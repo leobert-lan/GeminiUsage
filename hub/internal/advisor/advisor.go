@@ -1,13 +1,32 @@
 // Package advisor implements pure mathematical quota evaluation and scheduling
 // for multi-account Google AI One assets (Antigravity coding quotas + Veo video credits).
 //
-// 数学模型说明：
-//  1. 编程额度评分 S_coding(a) ∈ [0, 100]：
-//     仅对已知且非冷却账号计算综合分：
-//       S = 0.50 * r_5h + 0.35 * r_week + tierScore + idleBonus
-//     其中 r_5h 为 5 小时短窗剩余百分比，r_week 为周池剩余百分比（未采集时按保守值 50 计，避免虚高），
-//     tierScore (Free=0, Pro=6, Ultra=10)，idleBonus ∈ [0, 5] 随闲置时长递增。
-//     若周池余量为 0%，即使短窗未清零也判定为冷却不可用；未采集账号（status="unknown"）绝不参与推荐。
+// 数学模型说明（双窗单位时间密度耦合模型）：
+//
+//  1. 编程额度双维度与推荐权重 W(a)：
+//     每个账号拥有两个耦合的「过期即作废」额度桶：周池（战略总资产，周期 W_w = 168h）
+//     与 5H 短窗（战术限流阀，周期 W_5h = windowHours，Pro/Ultra 默认 5h）。
+//     对任一维度 k ∈ {week, 5h}：
+//       - 有效剩余时间：t_{k,eff} = max(t_k, t_{k,min})，未开窗/无倒计时按满窗 t_k = W_k 计；
+//         其中时间底界 t_{5h,min} = 0.5h、t_{w,min} = 6h，避免临重置前几分钟产生 1/t -> ∞ 奇点，
+//         同时过滤极小残余碎片对切换决策的误导。
+//       - 单位剩余时间额度（必需消耗速率）：r_k = q_k / t_{k,eff}（5H 以 %/h 表示，周池以 %/天 表示）。
+//       - 无量纲相对密度（相对全窗均匀消耗的倍率）：
+//           ρ_k = r_k / (100% / W_k) = (q_k / 100) / (t_{k,eff} / W_k)
+//         满额未开窗账号严格满足 ρ_w = ρ_5h = 1.0。
+//     双维度耦合规则：
+//       - 5H 维度作为短时水龙头存在消费速率上限（收益递减），通过单调有界饱和映射：
+//           f_5h(ρ) = 2ρ / (ρ + 1) ∈ [0, 2)
+//         保留零点 f(0)=0 与基准不动点 f(1)=1：当 ρ_5h < 1（短窗紧张）时显著降权；
+//         当 ρ_5h 远大于 1（已超人工消费上限）时平滑饱和，避免「短窗临重置但周池宽裕」反超「周池临期」账号。
+//       - 采用加权几何乘积（乘性耦合）兼顾短板约束与双维权重：
+//           W(a) = γ_tier · ρ_w^0.65 · f_5h(ρ_5h)^0.35
+//         其中套餐容量系数 γ_tier（Free=0.75, Pro=1.00, Ultra=1.20）体现同比例下高套餐绝对配额更大；
+//         满额未开窗 AI Pro 账号的基准权重恰好为 W = 1.00。
+//       - 所有已知且未冷却账号（ready 与 low）统一按 W(a) 连续排序，取消旧版按固定百分比硬切 status 档位造成的断层；
+//         仅将冷却（5H=0 或周池=0）与未采集（unknown）分离到后置分组。
+//       - Score ∈ [0, 100) 为 W(a) 的单调有界展示投影 100·W/(W+1)，保留向后兼容。
+//
 //  2. 视频 / AI 积分紧迫度 U_video(a)：
 //     仅对已采集（Remaining >= 0）的账号计算日耗与临期预警，绝不基于默认假值误报。
 package advisor
@@ -21,6 +40,15 @@ import (
 	"gemini-usage-hub/internal/model"
 )
 
+const (
+	weeklyWindowHours     = 168.0 // 7 * 24h
+	minEffectiveFiveHours = 0.5   // 30m: minimum practical coding sprint horizon to prevent t -> 0 singularity
+	minEffectiveWeekHours = 6.0   // 6h: roughly one active workday / short-window cycle floor for weekly pool
+	weeklyExponent        = 0.65  // strategic scarcity weight (weekly pool is the hard total capacity)
+	fiveHourExponent      = 0.35  // tactical availability & active-window harvesting weight
+	unknownDimNeutralRho  = 0.70  // conservative neutral density when only one of the two dimensions was captured
+)
+
 type EvaluatedCoding struct {
 	Known               bool                   `json:"known"`
 	Status              string                 `json:"status"` // "unknown" | "ready" | "low" | "cooldown"
@@ -32,7 +60,12 @@ type EvaluatedCoding struct {
 	WeeklyCooldownMs    int64                  `json:"weeklyCooldownMs"`
 	WeeklyCooldownText  string                 `json:"weeklyCooldownText"`
 	AutoRecovered       bool                   `json:"autoRecovered"`
-	Score               float64                `json:"score"`
+	FiveHourRate        float64                `json:"fiveHourRate"`     // %/h remaining in effective 5h horizon (0 if unknown)
+	WeeklyRatePerDay    float64                `json:"weeklyRatePerDay"` // %/day remaining in effective weekly horizon (0 if unknown)
+	FiveHourDensity     float64                `json:"fiveHourDensity"`  // normalized pace ratio vs uniform 5h burn (1.0 = full untouched)
+	WeeklyDensity       float64                `json:"weeklyDensity"`    // normalized pace ratio vs uniform weekly burn (1.0 = full untouched)
+	PriorityWeight      float64                `json:"priorityWeight"`   // coupled dual-window scheduling weight (1.0 = untouched AI Pro)
+	Score               float64                `json:"score"`            // monotonic [0, 100) projection of PriorityWeight
 	Models              []model.ModelQuotaItem `json:"models,omitempty"`
 }
 
@@ -161,7 +194,8 @@ func EvaluateAccount(acc model.Account, now time.Time, settings model.Settings) 
 		if wReset, err := time.Parse(time.RFC3339, acc.Coding.WeeklyResetAt); err == nil {
 			if wReset.After(now) {
 				weeklyCooldownMs = wReset.Sub(now).Milliseconds()
-			} else if weekPct == 0 {
+			} else if weekPct >= 0 && weekPct < 100 {
+				// Weekly reset timestamp has elapsed; treat the weekly pool as freshly refilled.
 				weekPct = 100
 				autoRecovered = true
 			}
@@ -172,8 +206,8 @@ func EvaluateAccount(acc model.Account, now time.Time, settings model.Settings) 
 		if resetTime, err := time.Parse(time.RFC3339, acc.Coding.ResetAt); err == nil {
 			if resetTime.After(now) {
 				cooldownMs = resetTime.Sub(now).Milliseconds()
-			} else if (status == "cooldown" || status == "low") && weekPct != 0 {
-				status = "ready"
+			} else if remPct >= 0 && remPct < 100 && weekPct != 0 {
+				// 5h reset timestamp has elapsed; treat the short window as freshly refilled.
 				remPct = 100
 				autoRecovered = true
 			}
@@ -183,40 +217,68 @@ func EvaluateAccount(acc model.Account, now time.Time, settings model.Settings) 
 	if codingKnown {
 		if weekPct == 0 || remPct == 0 {
 			status = "cooldown"
-		} else if status == "ready" && ((remPct >= 0 && remPct <= 30) || (weekPct >= 0 && weekPct <= 20)) {
+		} else if (remPct >= 0 && remPct <= 30) || (weekPct >= 0 && weekPct <= 20) {
 			status = "low"
+		} else {
+			status = "ready"
 		}
 	}
 
+	fiveHourRate := 0.0
+	weeklyRatePerDay := 0.0
+	fiveHourDensity := 0.0
+	weeklyDensity := 0.0
+	priorityWeight := 0.0
 	score := 0.0
 	if codingKnown && status != "cooldown" {
-		effWeek := 50.0
+		windowHFloat := float64(windowH)
+		if windowHFloat <= 0 {
+			windowHFloat = 5.0
+		}
+
+		// 1. Weekly strategic burn density (quota per unit remaining time vs uniform 100%/168h).
+		effRhoW := unknownDimNeutralRho
 		if weekPct >= 0 {
-			effWeek = float64(weekPct)
-		}
-		eff5h := effWeek
-		if remPct >= 0 {
-			eff5h = float64(remPct)
-		}
-		idleBonus := 5.0
-		if acc.Coding.LastUsedAt != "" {
-			if usedTime, err := time.Parse(time.RFC3339, acc.Coding.LastUsedAt); err == nil {
-				hoursSince := now.Sub(usedTime).Hours()
-				if hoursSince < 0 {
-					hoursSince = 0
-				}
-				idleBonus = math.Min(5.0, hoursSince/2.0)
+			remWeekH := weeklyWindowHours
+			if weeklyCooldownMs > 0 {
+				remWeekH = math.Min(weeklyWindowHours, float64(weeklyCooldownMs)/3600000.0)
 			}
+			effWeekH := math.Max(remWeekH, minEffectiveWeekHours)
+			rateWeekPerH := float64(weekPct) / effWeekH
+			weeklyRatePerDay = round1(rateWeekPerH * 24.0)
+			weeklyDensity = round2((float64(weekPct) / 100.0) / (effWeekH / weeklyWindowHours))
+			effRhoW = (float64(weekPct) / 100.0) / (effWeekH / weeklyWindowHours)
 		}
-		tierScore := 0.0
+
+		// 2. 5H short-window tactical density (quota per unit remaining time vs uniform 100%/windowHours).
+		effRho5h := unknownDimNeutralRho
+		if remPct >= 0 {
+			rem5hH := windowHFloat
+			if cooldownMs > 0 {
+				rem5hH = math.Min(windowHFloat, float64(cooldownMs)/3600000.0)
+			}
+			eff5hH := math.Max(rem5hH, minEffectiveFiveHours)
+			fiveHourRate = round1(float64(remPct) / eff5hH)
+			fiveHourDensity = round2((float64(remPct) / 100.0) / (eff5hH / windowHFloat))
+			effRho5h = (float64(remPct) / 100.0) / (eff5hH / windowHFloat)
+		}
+
+		// 3. Smooth concave saturation for 5h tap: f(0)=0, f(1)=1, lim_{ρ->∞} f(ρ)=2.
+		// Prevents an expiring short window on a weekly-abundant account from overriding
+		// an account whose weekly budget is about to expire unused.
+		sat5h := (2.0 * effRho5h) / (effRho5h + 1.0)
+
+		tierMul := 1.0
 		switch preset.ID {
 		case "ai_ultra":
-			tierScore = 10.0
-		case "ai_pro":
-			tierScore = 6.0
+			tierMul = 1.20
+		case "free":
+			tierMul = 0.75
 		}
-		score = 0.50*eff5h + 0.35*effWeek + tierScore + idleBonus
-		score = math.Min(100.0, math.Round(score*10)/10)
+
+		rawWeight := tierMul * math.Pow(effRhoW, weeklyExponent) * math.Pow(sat5h, fiveHourExponent)
+		priorityWeight = round2(rawWeight)
+		score = round1(100.0 * rawWeight / (rawWeight + 1.0))
 	}
 
 	// 2. Video / AI credits evaluation
@@ -282,6 +344,11 @@ func EvaluateAccount(acc model.Account, now time.Time, settings model.Settings) 
 			WeeklyCooldownMs:    weeklyCooldownMs,
 			WeeklyCooldownText:  FormatDuration(weeklyCooldownMs),
 			AutoRecovered:       autoRecovered,
+			FiveHourRate:        fiveHourRate,
+			WeeklyRatePerDay:    weeklyRatePerDay,
+			FiveHourDensity:     fiveHourDensity,
+			WeeklyDensity:       weeklyDensity,
+			PriorityWeight:      priorityWeight,
 			Score:               score,
 			Models:              acc.Coding.Models,
 		},
@@ -306,15 +373,26 @@ func BuildPlan(accounts []model.Account, now time.Time, settings model.Settings,
 		evaluated = append(evaluated, EvaluateAccount(acc, now, settings))
 	}
 
-	// Coding ranking
-	statusRank := map[string]int{"ready": 4, "low": 3, "cooldown": 2, "unknown": 1}
+	// Coding ranking:
+	// Partition strictly by true availability (available > cooldown > unknown) so low-percentage
+	// accounts whose reset is imminent compete fairly on PriorityWeight instead of hitting a cliff.
+	availGroup := func(c EvaluatedCoding) int {
+		if !c.Known || c.Status == "unknown" {
+			return 1
+		}
+		if c.Status == "cooldown" {
+			return 2
+		}
+		return 3
+	}
 	codingRanking := append([]EvaluatedAccount(nil), evaluated...)
 	sort.SliceStable(codingRanking, func(i, j int) bool {
 		a, b := codingRanking[i], codingRanking[j]
-		if statusRank[a.Coding.Status] != statusRank[b.Coding.Status] {
-			return statusRank[a.Coding.Status] > statusRank[b.Coding.Status]
+		ga, gb := availGroup(a.Coding), availGroup(b.Coding)
+		if ga != gb {
+			return ga > gb
 		}
-		if a.Coding.Status == "cooldown" {
+		if ga == 2 {
 			ai := effectiveRecoveryMs(a.Coding)
 			bi := effectiveRecoveryMs(b.Coding)
 			if ai <= 0 {
@@ -325,8 +403,14 @@ func BuildPlan(accounts []model.Account, now time.Time, settings model.Settings,
 			}
 			return ai < bi
 		}
-		if a.Coding.Score != b.Coding.Score {
-			return a.Coding.Score > b.Coding.Score
+		if a.Coding.PriorityWeight != b.Coding.PriorityWeight {
+			return a.Coding.PriorityWeight > b.Coding.PriorityWeight
+		}
+		if a.Coding.WeeklyDensity != b.Coding.WeeklyDensity {
+			return a.Coding.WeeklyDensity > b.Coding.WeeklyDensity
+		}
+		if a.Coding.FiveHourDensity != b.Coding.FiveHourDensity {
+			return a.Coding.FiveHourDensity > b.Coding.FiveHourDensity
 		}
 		return a.Account.Label < b.Account.Label
 	})
@@ -425,13 +509,20 @@ func BuildPlan(accounts []model.Account, now time.Time, settings model.Settings,
 		})
 	} else {
 		if bestCoding != nil {
-			parts := make([]string, 0, 3)
+			parts := make([]string, 0, 4)
 			parts = append(parts, bestCoding.Preset.ShortName)
 			if bestCoding.Coding.RemainingPct >= 0 {
 				parts = append(parts, fmt.Sprintf("5H %d%%", bestCoding.Coding.RemainingPct))
 			}
 			if bestCoding.Coding.WeeklyRemainingPct >= 0 {
-				parts = append(parts, fmt.Sprintf("周池 %d%%", bestCoding.Coding.WeeklyRemainingPct))
+				if bestCoding.Coding.WeeklyRatePerDay > 0 {
+					parts = append(parts, fmt.Sprintf("周池 %d%% (%.0f%%/天)", bestCoding.Coding.WeeklyRemainingPct, bestCoding.Coding.WeeklyRatePerDay))
+				} else {
+					parts = append(parts, fmt.Sprintf("周池 %d%%", bestCoding.Coding.WeeklyRemainingPct))
+				}
+			}
+			if bestCoding.Coding.PriorityWeight > 0 {
+				parts = append(parts, fmt.Sprintf("权重 %.2f×", bestCoding.Coding.PriorityWeight))
 			}
 			detail := joinDot(parts)
 			if nextRecovery != nil {
@@ -562,6 +653,14 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
 }
 
 func clampInt(v, lo, hi int) int {

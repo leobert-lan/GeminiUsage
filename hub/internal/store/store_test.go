@@ -135,3 +135,66 @@ func TestPollCommand_NewerRefreshAckSupersedesOlderStaleCommands(t *testing.T) {
 		t.Fatalf("expected nil after newer refresh ack (old %s must be superseded), got %+v", oldCmd.ID, got2)
 	}
 }
+
+func TestNodeManagement_RenamePinDeleteAndPruneOffline(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	// Register one old node and one active node.
+	if _, _, err := st.ApplyReport(model.ReportRequest{
+		NodeID:    "pc_old",
+		NodeLabel: "pc_y90vkt",
+		Account:   model.ReportAccountInput{Email: "alice@gmail.com"},
+	}, t0); err != nil {
+		t.Fatalf("report old: %v", err)
+	}
+	t1 := t0.Add(2 * time.Hour)
+	if _, _, err := st.ApplyReport(model.ReportRequest{
+		NodeID:    "pc_active",
+		NodeLabel: "pc_work",
+		Account:   model.ReportAccountInput{Email: "bob@gmail.com"},
+	}, t1); err != nil {
+		t.Fatalf("report active: %v", err)
+	}
+
+	// Rename active node and ensure subsequent heartbeat does not overwrite the pinned label.
+	renamed, err := st.RenameNode("pc_active", "公司台式机 · Bob", t1.Add(time.Minute))
+	if err != nil || renamed == nil || renamed.Label != "公司台式机 · Bob" || !renamed.LabelPinned {
+		t.Fatalf("unexpected rename result: %+v err=%v", renamed, err)
+	}
+	st.TouchNode("pc_active", "pc_work", "chrome_extension", "bob@gmail.com", t1.Add(2*time.Minute))
+	_, nodesAfterTouch := st.Snapshot(t1.Add(2 * time.Minute))
+	for _, n := range nodesAfterTouch {
+		if n.NodeID == "pc_active" && n.Label != "公司台式机 · Bob" {
+			t.Fatalf("expected pinned node label to survive TouchNode, got %q", n.Label)
+		}
+	}
+
+	// Prune offline removes pc_old and keeps online pc_active.
+	pruned, err := st.PruneOfflineNodes(t1.Add(2 * time.Minute))
+	if err != nil || len(pruned) != 1 || pruned[0] != "pc_old" {
+		t.Fatalf("expected [pc_old] pruned, got %v err=%v", pruned, err)
+	}
+	snap, nodesAfterPrune := st.Snapshot(t1.Add(2 * time.Minute))
+	if len(nodesAfterPrune) != 1 || nodesAfterPrune[0].NodeID != "pc_active" {
+		t.Fatalf("expected only pc_active remaining, got %+v", nodesAfterPrune)
+	}
+	for _, acc := range snap.Accounts {
+		if acc.Email == "alice@gmail.com" && acc.LastNodeID != "" {
+			t.Fatalf("expected dangling LastNodeID cleared, got %q", acc.LastNodeID)
+		}
+	}
+
+	// Delete remaining node explicitly.
+	ok, err := st.DeleteNode("pc_active", t1.Add(3*time.Minute))
+	if err != nil || !ok {
+		t.Fatalf("delete pc_active: ok=%v err=%v", ok, err)
+	}
+	_, nodesAfterDelete := st.Snapshot(t1.Add(3 * time.Minute))
+	if len(nodesAfterDelete) != 0 {
+		t.Fatalf("expected 0 nodes after delete, got %d", len(nodesAfterDelete))
+	}
+}

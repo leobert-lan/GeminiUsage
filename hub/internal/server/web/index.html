@@ -50,18 +50,21 @@
 
     <!-- 核心账号额度矩阵 -->
     <section id="accountsBox" class="acc-grid"></section>
-  </main>
 
-  <!-- 采集节点面板（点顶栏在线状态弹出） -->
-  <div id="nodesModal" class="modal hidden" role="dialog" aria-modal="true">
-    <div class="sheet">
-      <div class="sheet-head">
-        <h3>采集节点</h3>
-        <button id="btnCloseNodes" class="btn icon sm" type="button" aria-label="关闭">✕</button>
+    <!-- 主页面节点管理面板 -->
+    <section id="nodesPanel" class="nodes-panel" aria-label="采集节点管理">
+      <div class="panel-head">
+        <div class="panel-title-group">
+          <h2>节点管理</h2>
+          <span id="nodesSummary" class="panel-badge">加载中</span>
+        </div>
+        <div class="row">
+          <button id="btnPruneOffline" class="btn sm danger hidden" type="button">清理离线</button>
+        </div>
       </div>
       <div id="nodesList" class="nodes-list"></div>
-    </div>
-  </div>
+    </section>
+  </main>
 
   <!-- 添加 / 校准账号弹窗 -->
   <div id="accModal" class="modal hidden" role="dialog" aria-modal="true">

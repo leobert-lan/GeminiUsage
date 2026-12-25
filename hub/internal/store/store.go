@@ -400,10 +400,12 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 		node = &model.CollectorNode{NodeID: nodeID}
 		s.data.Nodes[nodeID] = node
 	}
-	if req.NodeLabel != "" {
-		node.Label = req.NodeLabel
-	} else if node.Label == "" {
-		node.Label = nodeID
+	if !node.LabelPinned {
+		if req.NodeLabel != "" {
+			node.Label = req.NodeLabel
+		} else if node.Label == "" {
+			node.Label = nodeID
+		}
 	}
 	if req.CollectorType != "" {
 		node.CollectorType = req.CollectorType
@@ -624,10 +626,12 @@ func (s *Store) TouchNode(nodeID, label, collectorType, email string, now time.T
 		node = &model.CollectorNode{NodeID: nodeID}
 		s.data.Nodes[nodeID] = node
 	}
-	if label != "" {
-		node.Label = label
-	} else if node.Label == "" {
-		node.Label = nodeID
+	if !node.LabelPinned {
+		if label != "" {
+			node.Label = label
+		} else if node.Label == "" {
+			node.Label = nodeID
+		}
 	}
 	if collectorType != "" {
 		node.CollectorType = collectorType
@@ -638,6 +642,90 @@ func (s *Store) TouchNode(nodeID, label, collectorType, email string, now time.T
 		node.AccountEmail = strings.TrimSpace(strings.ToLower(email))
 	}
 	node.LastSeenAt = now.UTC().Format(time.RFC3339)
+}
+
+// RenameNode sets a user-defined display label for an existing collector node and pins it
+// so extension heartbeats do not overwrite it. Passing an empty label unpins and falls back to nodeID.
+func (s *Store) RenameNode(nodeID, newLabel string, now time.Time) (*model.CollectorNode, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	node, ok := s.data.Nodes[nodeID]
+	if !ok {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(newLabel)
+	if trimmed == "" {
+		node.Label = nodeID
+		node.LabelPinned = false
+	} else {
+		node.Label = trimmed
+		node.LabelPinned = true
+	}
+	cp := *node
+	if ts, err := time.Parse(time.RFC3339, cp.LastSeenAt); err == nil {
+		cp.Online = now.Sub(ts) <= NodeOnlineWindow
+	}
+	s.bumpLocked(now)
+	return &cp, s.persistLocked()
+}
+
+// DeleteNode removes a collector node record (e.g. a renamed/orphaned Chrome Profile)
+// and clears any dangling Account.LastNodeID reference.
+func (s *Store) DeleteNode(nodeID string, now time.Time) (bool, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.data.Nodes[nodeID]; !ok {
+		return false, nil
+	}
+	delete(s.data.Nodes, nodeID)
+	for i := range s.data.Accounts {
+		if s.data.Accounts[i].LastNodeID == nodeID {
+			s.data.Accounts[i].LastNodeID = ""
+		}
+	}
+	s.bumpLocked(now)
+	return true, s.persistLocked()
+}
+
+// PruneOfflineNodes removes all collector nodes that have exceeded NodeOnlineWindow.
+func (s *Store) PruneOfflineNodes(now time.Time) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	deleted := make([]string, 0)
+	deletedSet := make(map[string]bool)
+	for id, n := range s.data.Nodes {
+		online := false
+		if ts, err := time.Parse(time.RFC3339, n.LastSeenAt); err == nil {
+			online = now.Sub(ts) <= NodeOnlineWindow
+		}
+		if !online {
+			delete(s.data.Nodes, id)
+			deleted = append(deleted, id)
+			deletedSet[id] = true
+		}
+	}
+	if len(deleted) == 0 {
+		return deleted, nil
+	}
+	sort.Strings(deleted)
+	for i := range s.data.Accounts {
+		if deletedSet[s.data.Accounts[i].LastNodeID] {
+			s.data.Accounts[i].LastNodeID = ""
+		}
+	}
+	s.bumpLocked(now)
+	return deleted, s.persistLocked()
 }
 
 // PollCommand updates node heartbeat and returns the newest un-acked unexpired command for this node.
@@ -651,10 +739,12 @@ func (s *Store) PollCommand(nodeID, label, collectorType, email string, now time
 		node = &model.CollectorNode{NodeID: nodeID}
 		s.data.Nodes[nodeID] = node
 	}
-	if label != "" {
-		node.Label = label
-	} else if node.Label == "" {
-		node.Label = nodeID
+	if !node.LabelPinned {
+		if label != "" {
+			node.Label = label
+		} else if node.Label == "" {
+			node.Label = nodeID
+		}
 	}
 	if collectorType != "" {
 		node.CollectorType = collectorType

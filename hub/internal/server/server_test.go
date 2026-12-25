@@ -401,3 +401,65 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 		t.Fatalf("timed out waiting for QQ refresh follow-up reply")
 	}
 }
+
+func TestServer_NodeManagementAPI(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "hub.json"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	srv, err := New(st, nil, nil, "tok")
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := t0
+	srv.Now = func() time.Time { return now }
+
+	_, _, _ = st.ApplyReport(model.ReportRequest{
+		NodeID:    "pc_stale",
+		NodeLabel: "pc_y90vkt",
+		Account:   model.ReportAccountInput{Email: "a@gmail.com"},
+	}, t0)
+	now = t0.Add(30 * time.Minute)
+	_, _, _ = st.ApplyReport(model.ReportRequest{
+		NodeID:    "pc_live",
+		NodeLabel: "pc_work",
+		Account:   model.ReportAccountInput{Email: "a@gmail.com"},
+	}, now)
+
+	// 1. Rename live node
+	reqRename := httptest.NewRequest(http.MethodPut, "/api/nodes/pc_live", bytes.NewBufferString(`{"label":"主工作机"}`))
+	reqRename.Header.Set("X-Hub-Token", "tok")
+	recRename := httptest.NewRecorder()
+	srv.ServeHTTP(recRename, reqRename)
+	if recRename.Code != http.StatusOK || !strings.Contains(recRename.Body.String(), "主工作机") {
+		t.Fatalf("rename failed: %d %s", recRename.Code, recRename.Body.String())
+	}
+
+	// 2. Prune offline removes pc_stale only
+	reqPrune := httptest.NewRequest(http.MethodDelete, "/api/nodes/offline", nil)
+	reqPrune.Header.Set("X-Hub-Token", "tok")
+	recPrune := httptest.NewRecorder()
+	srv.ServeHTTP(recPrune, reqPrune)
+	if recPrune.Code != http.StatusOK || !strings.Contains(recPrune.Body.String(), `"pc_stale"`) {
+		t.Fatalf("prune offline failed: %d %s", recPrune.Code, recPrune.Body.String())
+	}
+
+	// 3. Delete pc_live explicitly
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/nodes/pc_live", nil)
+	reqDel.Header.Set("X-Hub-Token", "tok")
+	recDel := httptest.NewRecorder()
+	srv.ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("delete node failed: %d %s", recDel.Code, recDel.Body.String())
+	}
+
+	// 4. Deleting missing node returns 404
+	rec404 := httptest.NewRecorder()
+	req404 := httptest.NewRequest(http.MethodDelete, "/api/nodes/pc_live", nil)
+	req404.Header.Set("X-Hub-Token", "tok")
+	srv.ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for already-deleted node, got %d", rec404.Code)
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"sync"
@@ -145,6 +146,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/events/stream", s.withAuth(s.handleEventStream))
 	s.mux.HandleFunc("/api/accounts", s.withAuth(s.handleAccounts))
 	s.mux.HandleFunc("/api/accounts/", s.withAuth(s.handleAccountByID))
+	s.mux.HandleFunc("/api/nodes/offline", s.withAuth(s.handlePruneOfflineNodes))
+	s.mux.HandleFunc("/api/nodes/", s.withAuth(s.handleNodeByID))
 	s.mux.HandleFunc("/api/settings", s.withAuth(s.handleSettings))
 	s.mux.HandleFunc("/api/notify/test", s.withAuth(s.handleNotifyTest))
 	s.mux.HandleFunc("/api/qqbot/menu", s.withAuth(s.handleQQBotSyncMenu))
@@ -156,7 +159,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// CORS for Chrome/Edge extension background workers & mobile browsers
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Hub-Token, If-None-Match")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -470,6 +473,75 @@ func (s *Server) handleAccountByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+func (s *Server) handlePruneOfflineNodes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete && r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	deleted, err := s.Store.PruneOfflineNodes(s.Now())
+	if err != nil {
+		writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	log.Printf("[hub] prune offline nodes: deleted=%v", deleted)
+	writeJSON(w, r, http.StatusOK, map[string]any{
+		"ok":      true,
+		"deleted": deleted,
+		"count":   len(deleted),
+	})
+}
+
+func (s *Server) handleNodeByID(w http.ResponseWriter, r *http.Request) {
+	rawID := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/nodes/"), "/")
+	if rawID == "" || strings.Contains(rawID, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	nodeID, err := url.PathUnescape(rawID)
+	if err != nil || strings.TrimSpace(nodeID) == "" {
+		writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid nodeId"})
+		return
+	}
+
+	switch r.Method {
+	case http.MethodDelete:
+		ok, err := s.Store.DeleteNode(nodeID, s.Now())
+		if err != nil {
+			writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		log.Printf("[hub] node deleted: id=%s", nodeID)
+		writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "nodeId": nodeID})
+
+	case http.MethodPut, http.MethodPatch:
+		var req struct {
+			Label string `json:"label"`
+		}
+		if err := decodeJSON(r.Body, &req); err != nil {
+			writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		node, err := s.Store.RenameNode(nodeID, req.Label, s.Now())
+		if err != nil {
+			writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if node == nil {
+			http.NotFound(w, r)
+			return
+		}
+		log.Printf("[hub] node renamed: id=%s label=%q pinned=%v", nodeID, node.Label, node.LabelPinned)
+		writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "node": node})
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {

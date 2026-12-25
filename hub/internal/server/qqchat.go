@@ -395,13 +395,23 @@ func (s *Server) formatQQQuotaCard(now time.Time, banner string) (md string, pla
 	plB.WriteString(title + "\n")
 
 	if bc := plan.CodingPlan.Recommended; bc != nil {
-		mdB.WriteString(fmt.Sprintf("> **编程首选**：**%s**（5H `%s` · 周池 `%s`）\n",
+		wTag := ""
+		if bc.Coding.PriorityWeight > 0 {
+			wTag = fmt.Sprintf("权重 `%.2f×` · ", bc.Coding.PriorityWeight)
+		}
+		mdB.WriteString(fmt.Sprintf("> **编程首选**：**%s**（%s5H `%s` · 周池 `%s`）\n",
 			bc.Account.Label,
+			wTag,
 			formatPct(bc.Coding.RemainingPct),
 			formatPct(bc.Coding.WeeklyRemainingPct),
 		))
-		plB.WriteString(fmt.Sprintf("编程首选：%s（5H %s / 周池 %s）\n",
+		pwTag := ""
+		if bc.Coding.PriorityWeight > 0 {
+			pwTag = fmt.Sprintf("权重 %.2f× | ", bc.Coding.PriorityWeight)
+		}
+		plB.WriteString(fmt.Sprintf("编程首选：%s（%s5H %s / 周池 %s）\n",
 			bc.Account.Label,
+			pwTag,
 			formatPct(bc.Coding.RemainingPct),
 			formatPct(bc.Coding.WeeklyRemainingPct),
 		))
@@ -435,16 +445,27 @@ func (s *Server) formatQQQuotaCard(now time.Time, banner string) (md string, pla
 	mdB.WriteString("\n---\n")
 	plB.WriteString("\n")
 	for i, item := range ranked {
-		mdB.WriteString(fmt.Sprintf("\n**%d. %s** · %s\n", i+1, item.Account.Label, item.Preset.ShortName))
-		plB.WriteString(fmt.Sprintf("\n%d. %s [%s]", i+1, item.Account.Label, item.Preset.ShortName))
+		weightSuffix := ""
+		if item.Coding.Known && item.Coding.Status != "cooldown" && item.Coding.PriorityWeight > 0 {
+			weightSuffix = fmt.Sprintf(" · 权重 %.2f×", item.Coding.PriorityWeight)
+		}
+		mdB.WriteString(fmt.Sprintf("\n**%d. %s** · %s%s\n", i+1, item.Account.Label, item.Preset.ShortName, weightSuffix))
+		plB.WriteString(fmt.Sprintf("\n%d. %s [%s]%s", i+1, item.Account.Label, item.Preset.ShortName, weightSuffix))
 
 		s5h := formatPct(item.Coding.RemainingPct)
 		if item.Coding.CooldownText != "" {
 			s5h += fmt.Sprintf("（%s重置）", item.Coding.CooldownText)
 		}
 		sw := formatPct(item.Coding.WeeklyRemainingPct)
+		wMeta := make([]string, 0, 2)
 		if item.Coding.WeeklyCooldownText != "" {
-			sw += fmt.Sprintf("（%s）", item.Coding.WeeklyCooldownText)
+			wMeta = append(wMeta, item.Coding.WeeklyCooldownText)
+		}
+		if item.Coding.WeeklyRatePerDay > 0 {
+			wMeta = append(wMeta, fmt.Sprintf("%.0f%%/天", item.Coding.WeeklyRatePerDay))
+		}
+		if len(wMeta) > 0 {
+			sw += fmt.Sprintf("（%s）", strings.Join(wMeta, " · "))
 		}
 		mdB.WriteString(fmt.Sprintf("- 5H 额度：**%s**\n- 周总额度：**%s**\n", s5h, sw))
 		plB.WriteString(fmt.Sprintf("\n   5H %s | 周池 %s", s5h, sw))

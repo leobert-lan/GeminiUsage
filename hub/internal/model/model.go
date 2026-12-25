@@ -130,9 +130,12 @@ type Account struct {
 	Video           VideoQuota  `json:"video"`
 }
 
+// CollectorNode represents one registered Chrome Profile / CLI / Electron collector.
+// LabelPinned 为 true 表示用户在总端管理页显式改名，后续扩展心跳或上报不得将其覆盖回旧名称。
 type CollectorNode struct {
 	NodeID           string `json:"nodeId"`
 	Label            string `json:"label"`
+	LabelPinned      bool   `json:"labelPinned,omitempty"`
 	CollectorType    string `json:"collectorType"` // "chrome_extension" | "electron" | "cli"
 	AccountEmail     string `json:"accountEmail,omitempty"`
 	LastSeenAt       string `json:"lastSeenAt"`

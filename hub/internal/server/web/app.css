@@ -25,8 +25,9 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-h1, h3 { margin: 0; font-weight: 600; letter-spacing: -0.02em; }
+h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: -0.02em; }
 h1 { font-size: 16px; }
+h2 { font-size: 14px; }
 h3 { font-size: 15px; }
 
 .wrap {
@@ -349,6 +350,36 @@ h3 { font-size: 15px; }
 }
 .q-reset:empty { display: none; }
 
+/* Dual-window rate density & priority weight strip */
+.pace-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--tx3);
+}
+.pace-detail {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.weight-pill {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface2);
+  border: 1px solid var(--bd);
+  color: var(--tx2);
+  font-weight: 500;
+}
+.weight-pill.top {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.35);
+  background: rgba(34, 197, 94, 0.1);
+}
+
 /* Per-model dual quota breakdown */
 .model-list {
   display: flex;
@@ -495,6 +526,50 @@ h3 { font-size: 15px; }
 .qq-status.warn { color: var(--warn); background: rgba(245, 158, 11, 0.14); }
 .qq-status.bad { color: var(--bad); background: rgba(239, 68, 68, 0.14); }
 
+.nodes-panel {
+  background: var(--surface);
+  border: 1px solid var(--bd);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: border-color 0.25s;
+}
+.nodes-panel.flash {
+  animation: panelFlash 0.9s ease;
+}
+@keyframes panelFlash {
+  0% { border-color: rgba(255, 255, 255, 0.42); }
+  100% { border-color: var(--bd); }
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.panel-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.panel-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface2);
+  border: 1px solid var(--bd);
+  color: var(--tx2);
+}
+.panel-badge.warn {
+  color: var(--warn);
+  border-color: rgba(245, 158, 11, 0.3);
+  background: rgba(245, 158, 11, 0.08);
+}
+
 .nodes-list {
   display: flex;
   flex-direction: column;
@@ -504,11 +579,86 @@ h3 { font-size: 15px; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   padding: 10px 12px;
   border-radius: 10px;
   background: var(--surface2);
   border: 1px solid var(--bd);
+}
+.node-row.offline {
+  border-style: dashed;
+  background: rgba(24, 24, 27, 0.55);
+}
+.node-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.node-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.node-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.node-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--tx);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.node-row.offline .node-name { color: var(--tx2); }
+.node-id-tag {
+  font: 11px/1 ui-monospace, Consolas, monospace;
+  color: var(--tx3);
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--bd);
+  flex-shrink: 0;
+}
+.node-state-tag {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  color: var(--tx3);
+  background: rgba(255, 255, 255, 0.05);
+  flex-shrink: 0;
+}
+.node-meta {
+  font-size: 12px;
+  color: var(--tx3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.node-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.node-edit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+.node-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 4px 10px;
 }
 
 .form-grid {
@@ -565,4 +715,6 @@ input:focus, select:focus, textarea:focus {
   .decision-bar, .acc-grid, .form-grid { grid-template-columns: 1fr; }
   .dec-cell + .dec-cell { border-left: none; border-top: 1px solid var(--bd); }
   .sync-age { display: none; }
+  .node-row { flex-direction: column; align-items: stretch; }
+  .node-actions { justify-content: flex-end; }
 }

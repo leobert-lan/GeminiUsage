@@ -3,6 +3,7 @@
   const TOKEN_KEY = 'gemini_hub_token';
   let lastEtag = '';
   let lastData = null;
+  let editingNodeId = '';
 
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -106,6 +107,7 @@
       const parts = [];
       if (bc.coding.remainingPct >= 0) parts.push(`5H ${bc.coding.remainingPct}%`);
       if (bc.coding.weeklyRemainingPct >= 0) parts.push(`周池 ${bc.coding.weeklyRemainingPct}%`);
+      if (bc.coding.priorityWeight > 0) parts.push(`权重 ${bc.coding.priorityWeight.toFixed(2)}×`);
       codingNameHtml = `<span class="dec-name">${esc(bc.account.label)}</span>`;
       codingMetaHtml = `<span class="dec-meta">${esc(parts.join(' · '))}</span>`;
     } else if (nr) {
@@ -146,25 +148,91 @@
 
   function renderNodes(nodes) {
     const onlineCount = nodes.filter((n) => n.online).length;
+    const offlineCount = nodes.length - onlineCount;
     $('nodeDot').className = `dot ${onlineCount > 0 ? 'ok' : ''}`;
-    $('nodePillText').textContent = nodes.length ? `${onlineCount} 节点在线` : '无节点';
+    $('nodePillText').textContent = !nodes.length
+      ? '无节点'
+      : offlineCount > 0
+        ? `${onlineCount}/${nodes.length} 节点在线`
+        : `${onlineCount} 节点在线`;
+
+    const summary = $('nodesSummary');
+    if (summary) {
+      summary.className = `panel-badge${offlineCount > 0 ? ' warn' : ''}`;
+      summary.textContent = !nodes.length
+        ? '0 个节点'
+        : offlineCount > 0
+          ? `${onlineCount} 在线 · ${offlineCount} 离线`
+          : `${onlineCount} 在线`;
+    }
+
+    const pruneBtn = $('btnPruneOffline');
+    if (pruneBtn) {
+      pruneBtn.classList.toggle('hidden', offlineCount === 0);
+      pruneBtn.textContent = `清理离线 (${offlineCount})`;
+    }
+
+    // Do not interrupt an active inline node rename during background polling.
+    if (editingNodeId) {
+      if (!nodes.some((n) => n.nodeId === editingNodeId)) {
+        editingNodeId = '';
+      } else if ($('nodesList').querySelector(`input[data-rename-input="${CSS.escape(editingNodeId)}"]`)) {
+        return;
+      }
+    }
 
     $('nodesList').innerHTML = nodes.length
       ? nodes
-          .map(
-            (n) => `<div class="node-row">
-              <div class="row" style="gap:8px">
+          .map((n) => {
+            const displayName = n.label || n.nodeId;
+            const showIdTag = n.label && n.label !== n.nodeId;
+            const metaParts = [];
+            if (n.accountEmail) metaParts.push(n.accountEmail);
+            metaParts.push(n.online ? `活跃于 ${relTime(n.lastSeenAt)}` : `离线 · ${relTime(n.lastSeenAt)}`);
+            if (n.pendingCommandId) metaParts.push('采集中');
+            else if (n.lastMessage && n.online) metaParts.push(n.lastMessage);
+
+            if (editingNodeId === n.nodeId) {
+              return `<div class="node-row editing" data-node-id="${esc(n.nodeId)}">
+                <div class="node-edit-row">
+                  <input class="inp node-rename-input" type="text" value="${esc(displayName)}" placeholder="输入节点名称" data-rename-input="${esc(n.nodeId)}" />
+                  <div class="node-actions">
+                    <button class="btn sm primary" type="button" data-rename-save="${esc(n.nodeId)}">保存</button>
+                    <button class="btn sm" type="button" data-rename-cancel="1">取消</button>
+                  </div>
+                </div>
+              </div>`;
+            }
+
+            return `<div class="node-row ${n.online ? '' : 'offline'}" data-node-id="${esc(n.nodeId)}">
+              <div class="node-info">
                 <span class="dot ${n.online ? 'ok' : ''}"></span>
-                <div>
-                  <div style="font-size:13px;font-weight:500">${esc(n.label || n.nodeId)}</div>
-                  <div class="muted xs">${esc(n.accountEmail || n.nodeId)} · ${relTime(n.lastSeenAt)}${n.pendingCommandId ? ' · 采集中' : ''}</div>
+                <div class="node-text">
+                  <div class="node-title-row">
+                    <span class="node-name">${esc(displayName)}</span>
+                    ${showIdTag ? `<code class="node-id-tag">${esc(n.nodeId)}</code>` : ''}
+                    ${n.online ? '' : '<span class="node-state-tag">离线</span>'}
+                  </div>
+                  <div class="node-meta">${esc(metaParts.join(' · '))}</div>
                 </div>
               </div>
-              <button class="btn sm" type="button" data-trigger="${esc(n.nodeId)}">采集</button>
-            </div>`
-          )
+              <div class="node-actions">
+                <button class="btn sm" type="button" data-node-trigger="${esc(n.nodeId)}" ${n.online ? '' : 'title="节点离线，指令将在其上线后生效"'}>采集</button>
+                <button class="btn sm" type="button" data-node-rename="${esc(n.nodeId)}">改名</button>
+                <button class="btn sm danger" type="button" data-node-delete="${esc(n.nodeId)}" data-node-label="${esc(displayName)}" data-node-online="${n.online ? '1' : '0'}">删除</button>
+              </div>
+            </div>`;
+          })
           .join('')
       : '<div class="muted xs">尚未接入电脑节点。在 Chrome 扩展的「配置」中填写本服务地址即可上线。</div>';
+
+    if (editingNodeId) {
+      const inp = $('nodesList').querySelector('input[data-rename-input]');
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    }
   }
 
   function render(d) {
@@ -201,6 +269,22 @@
 
         const reset5h = c.cooldownText ? `${c.cooldownText}` : '';
         const resetW = c.weeklyCooldownText ? `${c.weeklyCooldownText}` : '';
+
+        let paceHtml = '';
+        if (c.known && c.status !== 'cooldown' && c.priorityWeight > 0) {
+          const paceParts = [];
+          if (c.weeklyRemainingPct >= 0 && c.weeklyRatePerDay > 0) {
+            paceParts.push(`周 ${Math.round(c.weeklyRatePerDay)}%/天 (${c.weeklyDensity.toFixed(1)}×)`);
+          }
+          if (c.remainingPct >= 0 && c.fiveHourRate > 0) {
+            paceParts.push(`5H ${Math.round(c.fiveHourRate)}%/h`);
+          }
+          const isTop = a.id === topPickId;
+          paceHtml = `<div class="pace-foot">
+            <span class="pace-detail">${esc(paceParts.join(' · '))}</span>
+            <span class="weight-pill ${isTop ? 'top' : ''}" title="双窗单位时间密度权重（周池 0.65 × 5H 饱和 0.35，满额未开窗 Pro 基准 = 1.00×）">权重 ${c.priorityWeight.toFixed(2)}×</span>
+          </div>`;
+        }
 
         let creditsHtml;
         if (v.known) {
@@ -240,6 +324,8 @@
             ${renderMeterRow('5H 额度', c.remainingPct, reset5h)}
             ${renderMeterRow('周总额度', c.weeklyRemainingPct, resetW)}
           </div>
+
+          ${paceHtml}
 
           ${renderModelBreakdown(c.models)}
 
@@ -318,13 +404,19 @@
   // Event bindings
   $('btnTriggerAll').onclick = () => triggerRemote('all');
   $('btnAddAcc').onclick = () => openAccountModal('');
-  $('btnNodes').onclick = () => $('nodesModal').classList.remove('hidden');
-  $('btnCloseNodes').onclick = () => $('nodesModal').classList.add('hidden');
+  $('btnNodes').onclick = () => {
+    const panel = $('nodesPanel');
+    if (!panel) return;
+    panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    panel.classList.remove('flash');
+    void panel.offsetWidth;
+    panel.classList.add('flash');
+  };
   $('btnCloseAcc').onclick = () => $('accModal').classList.add('hidden');
   $('btnCloseCfg').onclick = () => $('cfgModal').classList.add('hidden');
 
   // Close modals on backdrop click
-  ['nodesModal', 'accModal', 'cfgModal'].forEach((id) => {
+  ['accModal', 'cfgModal'].forEach((id) => {
     $(id).addEventListener('click', (e) => {
       if (e.target === $(id)) $(id).classList.add('hidden');
     });
@@ -336,11 +428,86 @@
     refresh(true);
   };
 
-  $('nodesList').onclick = (e) => {
-    const b = e.target.closest('button[data-trigger]');
-    if (b) {
-      triggerRemote(b.dataset.trigger);
-      $('nodesModal').classList.add('hidden');
+  async function saveNodeRename(nodeId) {
+    const inp = $('nodesList').querySelector(`input[data-rename-input="${CSS.escape(nodeId)}"]`);
+    if (!inp) return;
+    const label = inp.value.trim();
+    try {
+      await api(`/api/nodes/${encodeURIComponent(nodeId)}`, {
+        method: 'PUT',
+        body: { label },
+      });
+      editingNodeId = '';
+      toast(label ? `节点已改名为「${label}」` : '已恢复默认节点名');
+      refresh(true);
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  $('btnPruneOffline').onclick = async () => {
+    if (!confirm('确定删除全部离线节点？活跃在线的节点不受影响。')) return;
+    try {
+      const { data } = await api('/api/nodes/offline', { method: 'DELETE' });
+      toast(data.count > 0 ? `已清理 ${data.count} 个离线节点` : '当前没有需要清理的离线节点');
+      refresh(true);
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+
+  $('nodesList').onclick = async (e) => {
+    const trig = e.target.closest('button[data-node-trigger]');
+    if (trig) {
+      triggerRemote(trig.dataset.nodeTrigger);
+      return;
+    }
+    const ren = e.target.closest('button[data-node-rename]');
+    if (ren) {
+      editingNodeId = ren.dataset.nodeRename;
+      renderNodes(lastData?.nodes || []);
+      return;
+    }
+    const save = e.target.closest('button[data-rename-save]');
+    if (save) {
+      await saveNodeRename(save.dataset.renameSave);
+      return;
+    }
+    if (e.target.closest('button[data-rename-cancel]')) {
+      editingNodeId = '';
+      renderNodes(lastData?.nodes || []);
+      return;
+    }
+    const del = e.target.closest('button[data-node-delete]');
+    if (del) {
+      const id = del.dataset.nodeDelete;
+      const label = del.dataset.nodeLabel || id;
+      const isOnline = del.dataset.nodeOnline === '1';
+      const msg = isOnline
+        ? `节点「${label}」当前在线。若对应 Chrome 扩展仍开启，删除后下次心跳会重新上线。\n确定删除？`
+        : `确定删除旧节点「${label}」(${id})？`;
+      if (!confirm(msg)) return;
+      try {
+        await api(`/api/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        if (editingNodeId === id) editingNodeId = '';
+        toast(`已删除节点「${label}」`);
+        refresh(true);
+      } catch (err) {
+        toast(err.message);
+      }
+    }
+  };
+
+  $('nodesList').onkeydown = (e) => {
+    const inp = e.target.closest('input[data-rename-input]');
+    if (!inp) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveNodeRename(inp.dataset.renameInput);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      editingNodeId = '';
+      renderNodes(lastData?.nodes || []);
     }
   };
 

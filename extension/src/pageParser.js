@@ -485,10 +485,126 @@ function parseVideoCredits(text, url, signals) {
 }
 
 /**
+ * 过滤掉心跳与埋点日志请求，归类在 View Usage 采集窗口内观测到的业务网络请求。
+ */
+export function classifyUsageNetworkEvents(events) {
+  const list = Array.isArray(events) ? events : [];
+  const ignoredRe =
+    /\/(?:ListInstances|RecordClientEvent|PollSignalingMessages|ListConversations)\b|play\.google\.com\/log/i;
+  const relevant = [];
+  const failed = [];
+  const inFlight = [];
+
+  for (const ev of list) {
+    if (!ev || !ev.url) continue;
+    if (ignoredRe.test(ev.url)) continue;
+    relevant.push(ev);
+    if (ev.inFlight) {
+      inFlight.push(ev);
+    } else if (ev.error || (typeof ev.status === 'number' && (ev.status === 0 || ev.status >= 400))) {
+      failed.push(ev);
+    }
+  }
+
+  return {
+    totalCount: list.length,
+    relevantCount: relevant.length,
+    inFlightCount: inFlight.length,
+    failedCount: failed.length,
+    relevant: relevant.slice(-12),
+    failed: failed.slice(-6),
+  };
+}
+
+/**
+ * 综合 DOM loading 探针与网络观测结果，判定本次 Antigravity 额度采集是否确认新鲜。
+ */
+export function evaluateUsageFreshness(probe, codingQuota) {
+  if (!probe) return null;
+  const hasParsedQuota = Boolean(
+    codingQuota &&
+      (codingQuota.remainingPct !== null ||
+        codingQuota.weeklyRemainingPct !== null ||
+        (Array.isArray(codingQuota.models) && codingQuota.models.length > 0))
+  );
+
+  if (!probe.sawContainer && !hasParsedQuota) {
+    return {
+      status: 'no_panel',
+      fresh: false,
+      reason: '未找到 Antigravity 额度面板',
+    };
+  }
+  if (probe.timedOutLoading) {
+    return {
+      status: 'stale_loading_timeout',
+      fresh: false,
+      reason: `额度面板 loading 超过 ${(probe.loadingDurationMs / 1000).toFixed(1)}s 未结束，当前页面仅为旧缓存`,
+    };
+  }
+  if (probe.closedWhileLoading) {
+    return {
+      status: 'stale_closed_loading',
+      fresh: false,
+      reason: '额度面板在 loading 未结束前关闭，无法确认最新数据',
+    };
+  }
+  if (probe.errorHint) {
+    return {
+      status: 'stale_error_ui',
+      fresh: false,
+      reason: `额度面板提示异常（${probe.errorHint}），当前可能为旧缓存`,
+    };
+  }
+
+  const net = probe.network || classifyUsageNetworkEvents(probe.networkEvents);
+  if (net && net.failedCount > 0) {
+    const sample = net.failed[0];
+    const shortPath = String(sample?.url || '').split('/').slice(-1)[0] || 'request';
+    const detail = sample?.error ? sample.error : `HTTP ${sample?.status ?? 'err'}`;
+    return {
+      status: 'stale_rpc_failed',
+      fresh: false,
+      reason: `刷新请求失败（${shortPath}: ${detail}），页面可能回退旧缓存`,
+    };
+  }
+  if (!hasParsedQuota) {
+    return {
+      status: 'no_data',
+      fresh: false,
+      reason: '额度面板已打开，但未读取到有效百分比',
+    };
+  }
+  if (probe.sawLoading && probe.loadingFinished) {
+    return {
+      status: 'fresh',
+      fresh: true,
+      reason: `已确认 loading 结束（${probe.loadingDurationMs}ms，命中 ${probe.loadingSignature || 'spinner'}）`,
+    };
+  }
+  return {
+    status: 'fresh_no_spinner',
+    fresh: true,
+    reason: `面板已稳定（观察 ${probe.totalWaitMs || 0}ms 内未检测到 loading 圆圈）`,
+  };
+}
+
+/**
  * 从页面可见文本、控件快照与辅助线索中提取结构化额度信息。
  */
 export function parseGooglePageSnapshot(
-  { url = '', title = '', text = '', accountHints = [], widgets = [], captureSteps = [] } = {},
+  {
+    url = '',
+    title = '',
+    text = '',
+    usageText = '',
+    accountHints = [],
+    widgets = [],
+    captureSteps = [],
+    usageProbe = null,
+    networkEvents = null,
+    perfNetworkEvents = null,
+  } = {},
   now = new Date()
 ) {
   const signals = [];
@@ -560,7 +676,40 @@ export function parseGooglePageSnapshot(
   }
 
   // 5. 提取 Antigravity 编程双额度（5H + 周池 + 分模型组 + 双重置倒计时）
-  const codingQuota = parseAntigravityQuotas(text, widgets, signals, now);
+  // 隔离不变量：当运行在带 usageProbe 的 Antigravity 页面时，额度解析仅信任真正定位到的浮层弹窗文本，
+  // 绝不回退扫描整页聊天记录，防止对话正文里提及的额度数字污染真实结果。
+  const isolatedUsageText = String(usageText || usageProbe?.containerText || '').trim();
+  const enforceIsolation =
+    pageKind === 'antigravity_web' &&
+    Boolean(usageProbe) &&
+    (!usageProbe.sawContainer ||
+      Boolean(isolatedUsageText) ||
+      Object.prototype.hasOwnProperty.call(usageProbe, 'containerText'));
+  const quotaSourceText = enforceIsolation ? isolatedUsageText : text;
+  const codingQuota = enforceIsolation && !isolatedUsageText
+    ? { remainingPct: null, weeklyRemainingPct: null, cooldownMinutes: null, weeklyCooldownMinutes: null, models: [] }
+    : parseAntigravityQuotas(quotaSourceText, enforceIsolation ? [] : widgets, signals, now);
+
+  // 6. 合并 Antigravity 弹窗 loading 探针与网络观测结果，得出新鲜度结论
+  let enrichedProbe = null;
+  let usageFreshness = null;
+  if (usageProbe && typeof usageProbe === 'object') {
+    const mergedNetEvents = Array.isArray(networkEvents) && networkEvents.length > 0
+      ? networkEvents
+      : Array.isArray(perfNetworkEvents)
+        ? perfNetworkEvents
+        : Array.isArray(usageProbe.networkEvents)
+          ? usageProbe.networkEvents
+          : [];
+    const netSummary = classifyUsageNetworkEvents(mergedNetEvents);
+    enrichedProbe = {
+      ...usageProbe,
+      networkSource: Array.isArray(networkEvents) && networkEvents.length > 0 ? 'main_hook' : 'perf_resource',
+      networkEvents: mergedNetEvents.slice(-20),
+      network: netSummary,
+    };
+    usageFreshness = evaluateUsageFreshness(enrichedProbe, codingQuota);
+  }
 
   return {
     url,
@@ -578,7 +727,9 @@ export function parseGooglePageSnapshot(
     codingCooldownMinutes: codingQuota.cooldownMinutes,
     weeklyCooldownMinutes: codingQuota.weeklyCooldownMinutes,
     captureSteps: Array.isArray(captureSteps) ? captureSteps : [],
-    rawExcerpt: extractDiagnosticExcerpt(text),
+    usageProbe: enrichedProbe,
+    usageFreshness,
+    rawExcerpt: extractDiagnosticExcerpt(isolatedUsageText || text),
     signals,
   };
 }

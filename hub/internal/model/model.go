@@ -37,6 +37,9 @@
 // 概念边界与哨兵值约定：
 //   - CodingQuota.Status == "unknown" 或 RemainingPct == -1 表示“尚未采集到 5h 编程额度”，不参与推荐排序，绝不伪造为 100%。
 //   - CodingQuota.WeeklyRemainingPct == -1 表示“未采集到周总额度（Weekly limit）”。
+//   - CodingQuota.Stale == true 表示“最近一次采集未能确认拿到最新数据（如弹窗 loading 超时、RPC 失败或登录过期）”，
+//     此时 RemainingPct / WeeklyRemainingPct / LastSyncedAt 严格保留上一次确认可信的历史缓存，绝不覆写洗白，
+//     由 StaleReason 与 LastAttemptAt 记录本次失败原因与尝试时间，供 Web 看板与 QQ 醒目标注。
 //   - VideoQuota.Remaining == -1 表示“尚未采集到 AI/视频积分”，不触发临期清零预警，绝不伪造为满额。
 //   - CodingQuota.ResetAt / WeeklyResetAt 为空字符串表示当前无重置倒计时；若早于 now，调度引擎动态视为回满。
 package model
@@ -104,7 +107,11 @@ type CodingQuota struct {
 	ResetAt            string           `json:"resetAt,omitempty"`       // RFC3339 (5h window reset)
 	WeeklyResetAt      string           `json:"weeklyResetAt,omitempty"` // RFC3339 (Weekly pool reset)
 	LastUsedAt         string           `json:"lastUsedAt,omitempty"`    // RFC3339
-	LastSyncedAt       string           `json:"lastSyncedAt,omitempty"`
+	LastSyncedAt       string           `json:"lastSyncedAt,omitempty"`  // RFC3339 (last confirmed fresh sync)
+	LastAttemptAt      string           `json:"lastAttemptAt,omitempty"` // RFC3339 (last capture attempt, fresh or failed)
+	Stale              bool             `json:"stale,omitempty"`         // true when latest capture failed/stale; old values preserved
+	StaleReason        string           `json:"staleReason,omitempty"`
+	LastFreshStatus    string           `json:"lastFreshStatus,omitempty"`
 	Models             []ModelQuotaItem `json:"models,omitempty"`
 	Source             string           `json:"source,omitempty"` // "manual" | "antigravity_web" | "cli"
 }
@@ -272,6 +279,11 @@ type ReportCodingInput struct {
 	WeeklyCooldownMinutes *int             `json:"weeklyCooldownMinutes,omitempty"`
 	Models                []ModelQuotaItem `json:"models,omitempty"`
 	Source                string           `json:"source,omitempty"`
+	// Fresh 为 nil 或 true 表示确认拿到最新数据；显式为 false 表示本次采集未确认最新，
+	// 总端保留原有历史额度与 LastSyncedAt 不覆盖，仅记录 Stale 告警与 StaleReason。
+	Fresh       *bool  `json:"fresh,omitempty"`
+	FreshStatus string `json:"freshStatus,omitempty"`
+	StaleReason string `json:"staleReason,omitempty"`
 }
 
 type ReportVideoInput struct {

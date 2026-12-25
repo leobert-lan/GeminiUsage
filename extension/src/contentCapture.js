@@ -246,7 +246,42 @@
   const isFlowOrLabs = /flow\.google|labs\.google/i.test(url);
   const isGoogleOne = /one\.google\.com/i.test(url);
   const captureSteps = [];
+  const guard = globalThis.__geminiUsageLoadingGuard || null;
   let openedPopovers = false;
+  let usageProbe = null;
+
+  const perfBaseline = (() => {
+    try {
+      return performance.getEntriesByType('resource').length;
+    } catch {
+      return 0;
+    }
+  })();
+
+  function collectPerfNetworkDelta() {
+    try {
+      return performance
+        .getEntriesByType('resource')
+        .slice(perfBaseline)
+        .filter((e) => e.initiatorType === 'xmlhttprequest' || e.initiatorType === 'fetch')
+        .map((e) => ({
+          url: String(e.name || '').split('?')[0],
+          type: e.initiatorType,
+          durMs: Math.round(e.duration || 0),
+          status: typeof e.responseStatus === 'number' ? e.responseStatus : undefined,
+          inFlight: false,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  // 关键不变量：存在 usageLoadingGuard 时只认真正的浮层 Usage 弹窗容器，
+  // 绝不扫描整页 body 文本，避免把 Antigravity 聊天记录里提到的 "Weekly limit / 5h limit" 误认作弹窗已打开。
+  function hasUsageSurfaceOpen() {
+    if (guard) return Boolean(guard.findUsageContainer(document, window));
+    return hasAntigravityUsageText(collectDeepText());
+  }
 
   const findModelSelector = () =>
     findClickableByText(
@@ -259,17 +294,19 @@
     findClickableByText(/(?:google\s+account|profile|credits?|积分|点数|账号|帐号)/i, { maxTextLen: 80 });
 
   // Background tabs (active: false) are throttled by Chrome; wait for SPA hydration before giving up on skeleton DOM.
-  if (isAntigravity && !hasAntigravityUsageText(collectDeepText()) && !findModelSelector() && !findSettingsBtn()) {
+  if (isAntigravity && !hasUsageSurfaceOpen() && !findModelSelector() && !findSettingsBtn()) {
     captureSteps.push('wait_agy_hydrate');
     await waitUntil(
-      () => hasAntigravityUsageText(collectDeepText()) || Boolean(findModelSelector()) || Boolean(findSettingsBtn()),
+      () => hasUsageSurfaceOpen() || Boolean(findModelSelector()) || Boolean(findSettingsBtn()),
       10000,
       200
     );
   }
 
   // Interactive multi-popover capture for Antigravity Web (Model menu -> View Usage submenu)
-  if (isAntigravity && !hasAntigravityUsageText(collectDeepText())) {
+  let openedViaHoverOnly = false;
+  let lastViewUsageEl = null;
+  if (isAntigravity && !hasUsageSurfaceOpen()) {
     // Path 1: Click Model selector button in chat composer -> hover/click "View Usage"
     const modelBtn = findModelSelector();
     if (modelBtn) {
@@ -283,22 +320,25 @@
 
       if (foundViewUsage) {
         const viewUsageEl = findViewUsage();
+        lastViewUsageEl = viewUsageEl;
         if (viewUsageEl) {
           captureSteps.push('hover_view_usage');
           fireHover(viewUsageEl);
           viewUsageEl.focus?.();
-          const openedByHover = await waitUntil(() => hasAntigravityUsageText(collectDeepText()), 900);
-          if (!openedByHover) {
+          const openedByHover = await waitUntil(() => hasUsageSurfaceOpen(), 550);
+          if (openedByHover) {
+            openedViaHoverOnly = true;
+          } else {
             captureSteps.push('click_view_usage');
             fireClick(viewUsageEl);
-            await waitUntil(() => hasAntigravityUsageText(collectDeepText()), 2200);
+            await waitUntil(() => hasUsageSurfaceOpen(), 2500);
           }
         }
       }
     }
 
     // Path 2 fallback: Open Settings -> Usage / Models panel if Path 1 didn't reveal usage
-    if (!hasAntigravityUsageText(collectDeepText())) {
+    if (!hasUsageSurfaceOpen()) {
       const settingsBtn = findSettingsBtn();
       if (settingsBtn) {
         captureSteps.push('click_settings');
@@ -309,9 +349,46 @@
         if (usageTab) {
           captureSteps.push('click_usage_tab');
           fireClick(usageTab);
-          await waitUntil(() => hasAntigravityUsageText(collectDeepText()), 2200);
+          await waitUntil(() => hasUsageSurfaceOpen(), 2500);
         }
       }
+    }
+  }
+
+  // Wait for Antigravity Usage popover loading indicator (top-right spinner) to settle before reading DOM,
+  // even when the popover was already open before capture started.
+  if (isAntigravity && guard) {
+    const readInFlightCount = () => Number(document.documentElement?.dataset?.agyNetInflight || 0);
+    usageProbe = await guard.waitForUsageSettled({
+      doc: document,
+      win: window,
+      sleep,
+      getInFlightCount: readInFlightCount,
+      initialObserveMs: 1000,
+      loadingTimeoutMs: 15000,
+      settleAfterDoneMs: 350,
+      pollIntervalMs: 120,
+    });
+
+    // If a hover-only submenu auto-dismissed while still loading, re-open via click and wait again.
+    if (usageProbe.closedWhileLoading && openedViaHoverOnly && lastViewUsageEl && isVisible(lastViewUsageEl)) {
+      captureSteps.push('retry_click_view_usage');
+      fireClick(lastViewUsageEl);
+      await waitUntil(() => hasUsageSurfaceOpen(), 2200);
+      usageProbe = await guard.waitForUsageSettled({
+        doc: document,
+        win: window,
+        sleep,
+        getInFlightCount: readInFlightCount,
+        initialObserveMs: 1000,
+        loadingTimeoutMs: 15000,
+        settleAfterDoneMs: 350,
+        pollIntervalMs: 120,
+      });
+    }
+
+    if (Array.isArray(usageProbe.steps) && usageProbe.steps.length > 0) {
+      captureSteps.push(...usageProbe.steps);
     }
   }
 
@@ -333,8 +410,10 @@
   }
 
   const text = collectDeepText();
+  const usageText = usageProbe?.containerText || '';
   const widgets = collectWidgets();
   const accountHints = collectAccountHints();
+  const perfNetworkEvents = isAntigravity ? collectPerfNetworkDelta() : [];
 
   // Cleanly dismiss any popovers we opened so active user tabs are left tidy
   if (openedPopovers) {
@@ -348,8 +427,11 @@
     url,
     title,
     text,
+    usageText,
     accountHints,
     widgets,
     captureSteps,
+    usageProbe,
+    perfNetworkEvents,
   };
 })();

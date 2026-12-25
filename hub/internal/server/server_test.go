@@ -463,3 +463,75 @@ func TestServer_NodeManagementAPI(t *testing.T) {
 		t.Fatalf("expected 404 for already-deleted node, got %d", rec404.Code)
 	}
 }
+
+func TestServer_StaleReportPreservesCacheAndAnnotatesQQCard(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "hub.json"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	srv, err := New(st, nil, nil, "")
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	now := t0
+	srv.Now = func() time.Time { return now }
+
+	// 1. Seed fresh quota
+	rem5h, remW := 86, 96
+	freshTrue := true
+	body1, _ := json.Marshal(model.ReportRequest{
+		NodeID:  "pc_1",
+		Account: model.ReportAccountInput{Email: "alice@gmail.com", Label: "主号", Tier: "ai_pro"},
+		Coding: &model.ReportCodingInput{
+			RemainingPct:       &rem5h,
+			WeeklyRemainingPct: &remW,
+			Fresh:              &freshTrue,
+			FreshStatus:        "fresh",
+			Source:             "antigravity_web",
+		},
+	})
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/api/report", bytes.NewReader(body1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("seed report failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Subsequent stale capture preserves 86%/96% and flags stale warning
+	now = t0.Add(2 * time.Hour)
+	freshFalse := false
+	body2, _ := json.Marshal(model.ReportRequest{
+		NodeID:  "pc_1",
+		Account: model.ReportAccountInput{Email: "alice@gmail.com"},
+		Coding: &model.ReportCodingInput{
+			Fresh:       &freshFalse,
+			FreshStatus: "stale_loading_timeout",
+			StaleReason: "额度面板 loading 超过 15.0s 未结束，当前页面仅为旧缓存",
+			Source:      "antigravity_web",
+		},
+	})
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/report", bytes.NewReader(body2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("stale report failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+
+	// 3. Snapshot API exposes preserved values + stale metadata
+	recSnap := httptest.NewRecorder()
+	srv.ServeHTTP(recSnap, httptest.NewRequest(http.MethodGet, "/api/snapshot", nil))
+	snapText := recSnap.Body.String()
+	if !strings.Contains(snapText, `"stale":true`) || !strings.Contains(snapText, `"hasStaleAccounts":true`) || !strings.Contains(snapText, `"remainingPct":86`) {
+		t.Fatalf("expected stale metadata + preserved 86%% in snapshot, got %s", snapText)
+	}
+
+	// 4. QQ card preserves old numbers and visibly annotates cache warning
+	md, plain := srv.formatQQQuotaCard(now, "实时采集完成（含未更新的历史缓存）")
+	for _, want := range []string{"历史缓存", "采集失败", "86%", "96%", "2小时前"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("expected QQ markdown to contain %q, got:\n%s", want, md)
+		}
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected QQ plain text to contain %q, got:\n%s", want, plain)
+		}
+	}
+}

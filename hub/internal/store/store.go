@@ -262,6 +262,12 @@ func (s *Store) UpsertAccount(acc model.Account, now time.Time) (model.Account, 
 	} else {
 		acc.Coding.Status = deriveCodingStatus(acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct)
 	}
+	if acc.Coding.Source == "manual" && (acc.Coding.RemainingPct >= 0 || acc.Coding.WeeklyRemainingPct >= 0) {
+		acc.Coding.Stale = false
+		acc.Coding.StaleReason = ""
+		acc.Coding.LastFreshStatus = "manual"
+		acc.Coding.LastAttemptAt = now.UTC().Format(time.RFC3339)
+	}
 	if acc.Video.Remaining < -1 {
 		acc.Video.Remaining = -1
 	}
@@ -329,11 +335,19 @@ func (s *Store) QuickAccountAction(id, action string, now time.Time) (*model.Acc
 			acc.Coding.RemainingPct = 100
 			acc.Coding.ResetAt = ""
 			acc.Coding.LastSyncedAt = nowStr
+			acc.Coding.LastAttemptAt = nowStr
+			acc.Coding.Stale = false
+			acc.Coding.StaleReason = ""
+			acc.Coding.LastFreshStatus = "manual"
 		case "low":
 			acc.Coding.Status = "low"
 			acc.Coding.RemainingPct = 30
 			acc.Coding.LastUsedAt = nowStr
 			acc.Coding.LastSyncedAt = nowStr
+			acc.Coding.LastAttemptAt = nowStr
+			acc.Coding.Stale = false
+			acc.Coding.StaleReason = ""
+			acc.Coding.LastFreshStatus = "manual"
 		case "cooldown":
 			wh := acc.Coding.WindowHours
 			if wh <= 0 {
@@ -344,6 +358,10 @@ func (s *Store) QuickAccountAction(id, action string, now time.Time) (*model.Acc
 			acc.Coding.ResetAt = now.Add(time.Duration(wh) * time.Hour).UTC().Format(time.RFC3339)
 			acc.Coding.LastUsedAt = nowStr
 			acc.Coding.LastSyncedAt = nowStr
+			acc.Coding.LastAttemptAt = nowStr
+			acc.Coding.Stale = false
+			acc.Coding.StaleReason = ""
+			acc.Coding.LastFreshStatus = "manual"
 		case "spend_lite":
 			cost := s.data.Settings.VeoLiteCost
 			if cost <= 0 {
@@ -438,6 +456,28 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 			}
 		}
 	}
+	// 当登录过期/采集失败导致本次上报拿不到邮箱时，回退用该节点上次绑定的邮箱或唯一关联账号定位，避免误建匿名新账号。
+	if idx == -1 && email == "" && node.AccountEmail != "" {
+		for i := range s.data.Accounts {
+			if s.data.Accounts[i].Email == node.AccountEmail {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx == -1 && email == "" && codingStaleOnly(req) {
+		matchedIdx := -1
+		matchedCnt := 0
+		for i := range s.data.Accounts {
+			if s.data.Accounts[i].LastNodeID == nodeID {
+				matchedIdx = i
+				matchedCnt++
+			}
+		}
+		if matchedCnt == 1 {
+			idx = matchedIdx
+		}
+	}
 
 	isNew := idx == -1
 	var acc model.Account
@@ -493,52 +533,82 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 	}
 
 	// 3. Merge coding quota
+	codingStaleReport := req.Coding != nil && req.Coding.Fresh != nil && !*req.Coding.Fresh
 	if req.Coding != nil {
-		if req.Coding.WindowHours > 0 {
-			acc.Coding.WindowHours = req.Coding.WindowHours
-		}
-		if req.Coding.RemainingPct != nil {
-			rem := clampInt(*req.Coding.RemainingPct, -1, 100)
-			acc.Coding.RemainingPct = rem
-		}
-		if req.Coding.WeeklyRemainingPct != nil {
-			acc.Coding.WeeklyRemainingPct = clampInt(*req.Coding.WeeklyRemainingPct, -1, 100)
-		}
-
-		// Update 5h reset timestamp; clear stale timer when quota recovers without a new timer.
-		if req.Coding.CooldownMinutes != nil && *req.Coding.CooldownMinutes > 0 {
-			acc.Coding.ResetAt = now.Add(time.Duration(*req.Coding.CooldownMinutes) * time.Minute).UTC().Format(time.RFC3339)
-		} else if req.Coding.ResetAt != "" {
-			acc.Coding.ResetAt = req.Coding.ResetAt
-		} else if req.Coding.RemainingPct != nil && *req.Coding.RemainingPct >= 100 {
-			acc.Coding.ResetAt = ""
-		}
-
-		// Update weekly reset timestamp; clear stale timer when weekly pool is full without a new timer.
-		if req.Coding.WeeklyCooldownMinutes != nil && *req.Coding.WeeklyCooldownMinutes > 0 {
-			acc.Coding.WeeklyResetAt = now.Add(time.Duration(*req.Coding.WeeklyCooldownMinutes) * time.Minute).UTC().Format(time.RFC3339)
-		} else if req.Coding.WeeklyResetAt != "" {
-			acc.Coding.WeeklyResetAt = req.Coding.WeeklyResetAt
-		} else if req.Coding.WeeklyRemainingPct != nil && *req.Coding.WeeklyRemainingPct >= 100 {
-			acc.Coding.WeeklyResetAt = ""
-		}
-
-		if req.Coding.Status != "" {
-			acc.Coding.Status = req.Coding.Status
+		if codingStaleReport {
+			// 未确认拿到最新数据：严格保留原有历史额度与 LastSyncedAt 不覆盖，仅记录失败状态与原因。
+			reason := strings.TrimSpace(req.Coding.StaleReason)
+			if reason == "" {
+				reason = "未获取到最新额度数据，当前显示为历史缓存"
+			}
+			acc.Coding.Stale = true
+			acc.Coding.StaleReason = reason
+			acc.Coding.LastAttemptAt = nowStr
+			if req.Coding.FreshStatus != "" {
+				acc.Coding.LastFreshStatus = req.Coding.FreshStatus
+			} else {
+				acc.Coding.LastFreshStatus = "stale"
+			}
+			if acc.Coding.Source == "" && req.Coding.Source != "" {
+				acc.Coding.Source = req.Coding.Source
+			}
+			node.LastStatus = "warn"
+			node.LastMessage = truncateRunes("采集失败（保留缓存）："+reason, 96)
 		} else {
-			acc.Coding.Status = deriveCodingStatus(acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct)
-		}
-		if acc.Coding.WeeklyRemainingPct == 0 || acc.Coding.RemainingPct == 0 {
-			acc.Coding.Status = "cooldown"
-		}
+			if req.Coding.WindowHours > 0 {
+				acc.Coding.WindowHours = req.Coding.WindowHours
+			}
+			if req.Coding.RemainingPct != nil {
+				rem := clampInt(*req.Coding.RemainingPct, -1, 100)
+				acc.Coding.RemainingPct = rem
+			}
+			if req.Coding.WeeklyRemainingPct != nil {
+				acc.Coding.WeeklyRemainingPct = clampInt(*req.Coding.WeeklyRemainingPct, -1, 100)
+			}
 
-		if len(req.Coding.Models) > 0 {
-			acc.Coding.Models = req.Coding.Models
+			// Update 5h reset timestamp; clear stale timer when quota recovers without a new timer.
+			if req.Coding.CooldownMinutes != nil && *req.Coding.CooldownMinutes > 0 {
+				acc.Coding.ResetAt = now.Add(time.Duration(*req.Coding.CooldownMinutes) * time.Minute).UTC().Format(time.RFC3339)
+			} else if req.Coding.ResetAt != "" {
+				acc.Coding.ResetAt = req.Coding.ResetAt
+			} else if req.Coding.RemainingPct != nil && *req.Coding.RemainingPct >= 100 {
+				acc.Coding.ResetAt = ""
+			}
+
+			// Update weekly reset timestamp; clear stale timer when weekly pool is full without a new timer.
+			if req.Coding.WeeklyCooldownMinutes != nil && *req.Coding.WeeklyCooldownMinutes > 0 {
+				acc.Coding.WeeklyResetAt = now.Add(time.Duration(*req.Coding.WeeklyCooldownMinutes) * time.Minute).UTC().Format(time.RFC3339)
+			} else if req.Coding.WeeklyResetAt != "" {
+				acc.Coding.WeeklyResetAt = req.Coding.WeeklyResetAt
+			} else if req.Coding.WeeklyRemainingPct != nil && *req.Coding.WeeklyRemainingPct >= 100 {
+				acc.Coding.WeeklyResetAt = ""
+			}
+
+			if req.Coding.Status != "" {
+				acc.Coding.Status = req.Coding.Status
+			} else {
+				acc.Coding.Status = deriveCodingStatus(acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct)
+			}
+			if acc.Coding.WeeklyRemainingPct == 0 || acc.Coding.RemainingPct == 0 {
+				acc.Coding.Status = "cooldown"
+			}
+
+			if len(req.Coding.Models) > 0 {
+				acc.Coding.Models = req.Coding.Models
+			}
+			if req.Coding.Source != "" {
+				acc.Coding.Source = req.Coding.Source
+			}
+			acc.Coding.LastSyncedAt = nowStr
+			acc.Coding.LastAttemptAt = nowStr
+			acc.Coding.Stale = false
+			acc.Coding.StaleReason = ""
+			if req.Coding.FreshStatus != "" {
+				acc.Coding.LastFreshStatus = req.Coding.FreshStatus
+			} else {
+				acc.Coding.LastFreshStatus = "fresh"
+			}
 		}
-		if req.Coding.Source != "" {
-			acc.Coding.Source = req.Coding.Source
-		}
-		acc.Coding.LastSyncedAt = nowStr
 	}
 
 	// 4. Merge video / AI credits quota
@@ -575,7 +645,11 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 
 	// 5. Auto-ack command if commandId was supplied
 	if req.CommandID != "" {
-		s.ackCommandLocked(req.CommandID, nodeID, "done", "上报已完成")
+		if codingStaleReport {
+			s.ackCommandLocked(req.CommandID, nodeID, "warn", node.LastMessage)
+		} else {
+			s.ackCommandLocked(req.CommandID, nodeID, "done", "上报已完成")
+		}
 	}
 
 	s.bumpLocked(now)
@@ -880,4 +954,19 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+func codingStaleOnly(req model.ReportRequest) bool {
+	return req.Coding != nil && req.Coding.Fresh != nil && !*req.Coding.Fresh
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
 }

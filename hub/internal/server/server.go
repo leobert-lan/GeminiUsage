@@ -292,11 +292,11 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	log.Printf("[hub] report: node=%s email=%s cmd=%s 5h=%d%% week=%d%% video=%d",
-		req.NodeID, acc.Email, req.CommandID, acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct, acc.Video.Remaining)
+	log.Printf("[hub] report: node=%s email=%s cmd=%s 5h=%d%% week=%d%% video=%d stale=%v reason=%q",
+		req.NodeID, acc.Email, req.CommandID, acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct, acc.Video.Remaining, acc.Coding.Stale, acc.Coding.StaleReason)
 
 	// Wake any pending QQ "刷新" session waiting for this commandID.
-	handledByQQ := s.notifyQQRefreshReport(req.CommandID, req.NodeID)
+	handledByQQ := s.notifyQQRefreshReport(req.CommandID, req.NodeID, acc.Coding.Stale)
 
 	// Optional push notification when a remote-triggered capture finishes
 	cfg := s.Store.Settings().Notify
@@ -322,6 +322,11 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 				vid = fmt.Sprintf("%d", account.Video.Remaining)
 			}
 			body := fmt.Sprintf("账号「%s」：5H %s / 周池 %s，AI 积分 %s", account.Label, c5h, cw, vid)
+			if account.Coding.Stale {
+				title = "远程采集未拿到最新额度（保留历史缓存）"
+				body = fmt.Sprintf("账号「%s」采集失败（%s），保留历史缓存：5H %s / 周池 %s，AI 积分 %s",
+					account.Label, account.Coding.StaleReason, c5h, cw, vid)
+			}
 			s.Notifier.SendAll(ctx, ncfg, title, body)
 		}(acc, cfg)
 	}

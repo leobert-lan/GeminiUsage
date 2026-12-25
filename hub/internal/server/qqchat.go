@@ -21,6 +21,7 @@ type qqRefreshWaiter struct {
 	nextSeq       int
 	expectedNodes int
 	reportedNodes map[string]bool
+	staleNodes    map[string]bool
 	reportCh      chan struct{}
 }
 
@@ -197,6 +198,7 @@ func (s *Server) registerQQRefreshWaiter(commandID string, msg qqbot.InboundMess
 		nextSeq:       2, // Passive reply #1 was the immediate ack; follow-up uses seq=2.
 		expectedNodes: expectedNodes,
 		reportedNodes: make(map[string]bool),
+		staleNodes:    make(map[string]bool),
 		reportCh:      make(chan struct{}, 1),
 	}
 
@@ -258,8 +260,9 @@ func (s *Server) registerQQRefreshWaiter(commandID string, msg qqbot.InboundMess
 	finish:
 		s.qqWaitMu.Lock()
 		reportedCount := len(w.reportedNodes)
+		staleCount := len(w.staleNodes)
 		s.qqWaitMu.Unlock()
-		log.Printf("[qqbot] refresh finish: cmd=%s reported=%d/%d timedOut=%v", commandID, reportedCount, w.expectedNodes, timedOut)
+		log.Printf("[qqbot] refresh finish: cmd=%s reported=%d/%d stale=%d timedOut=%v", commandID, reportedCount, w.expectedNodes, staleCount, timedOut)
 
 		cfg := s.Store.Settings().Notify.QQBot
 		if !cfg.Enabled || strings.TrimSpace(cfg.AppID) == "" || strings.TrimSpace(cfg.AppSecret) == "" {
@@ -269,6 +272,8 @@ func (s *Server) registerQQRefreshWaiter(commandID string, msg qqbot.InboundMess
 		banner := "实时采集已完成"
 		if timedOut && reportedCount == 0 {
 			banner = "等待采集回报超时（以下为缓存快照）"
+		} else if staleCount > 0 {
+			banner = "实时采集完成（含未更新的历史缓存）"
 		}
 		replyCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
@@ -279,7 +284,7 @@ func (s *Server) registerQQRefreshWaiter(commandID string, msg qqbot.InboundMess
 
 // notifyQQRefreshReport wakes a pending QQ "刷新" session when a collector reports back.
 // Returns true if a QQ refresh waiter owns this commandID.
-func (s *Server) notifyQQRefreshReport(commandID, nodeID string) bool {
+func (s *Server) notifyQQRefreshReport(commandID, nodeID string, stale bool) bool {
 	if commandID == "" {
 		return false
 	}
@@ -290,7 +295,10 @@ func (s *Server) notifyQQRefreshReport(commandID, nodeID string) bool {
 			nodeID = "unknown"
 		}
 		w.reportedNodes[nodeID] = true
-		log.Printf("[qqbot] refresh wake: cmd=%s node=%s reported=%d/%d", commandID, nodeID, len(w.reportedNodes), w.expectedNodes)
+		if stale {
+			w.staleNodes[nodeID] = true
+		}
+		log.Printf("[qqbot] refresh wake: cmd=%s node=%s stale=%v reported=%d/%d", commandID, nodeID, stale, len(w.reportedNodes), w.expectedNodes)
 		select {
 		case w.reportCh <- struct{}{}:
 		default:
@@ -399,21 +407,32 @@ func (s *Server) formatQQQuotaCard(now time.Time, banner string) (md string, pla
 		if bc.Coding.PriorityWeight > 0 {
 			wTag = fmt.Sprintf("权重 `%.2f×` · ", bc.Coding.PriorityWeight)
 		}
-		mdB.WriteString(fmt.Sprintf("> **编程首选**：**%s**（%s5H `%s` · 周池 `%s`）\n",
+		mdStale := ""
+		plStale := ""
+		if bc.Coding.Stale {
+			mdStale = " · ⚠️ **历史缓存**"
+			plStale = " [⚠️历史缓存]"
+		} else if plan.CodingPlan.HasStaleAccounts {
+			mdStale = fmt.Sprintf(" · ⚠️ 另含 `%d` 个缓存账号", plan.Summary.CodingStaleCount)
+			plStale = fmt.Sprintf(" [含%d个缓存账号]", plan.Summary.CodingStaleCount)
+		}
+		mdB.WriteString(fmt.Sprintf("> **编程首选**：**%s**（%s5H `%s` · 周池 `%s`）%s\n",
 			bc.Account.Label,
 			wTag,
 			formatPct(bc.Coding.RemainingPct),
 			formatPct(bc.Coding.WeeklyRemainingPct),
+			mdStale,
 		))
 		pwTag := ""
 		if bc.Coding.PriorityWeight > 0 {
 			pwTag = fmt.Sprintf("权重 %.2f× | ", bc.Coding.PriorityWeight)
 		}
-		plB.WriteString(fmt.Sprintf("编程首选：%s（%s5H %s / 周池 %s）\n",
+		plB.WriteString(fmt.Sprintf("编程首选：%s（%s5H %s / 周池 %s）%s\n",
 			bc.Account.Label,
 			pwTag,
 			formatPct(bc.Coding.RemainingPct),
 			formatPct(bc.Coding.WeeklyRemainingPct),
+			plStale,
 		))
 	} else if nr := plan.CodingPlan.NextRecovery; nr != nil {
 		wait := nr.Coding.CooldownText
@@ -449,8 +468,24 @@ func (s *Server) formatQQQuotaCard(now time.Time, banner string) (md string, pla
 		if item.Coding.Known && item.Coding.Status != "cooldown" && item.Coding.PriorityWeight > 0 {
 			weightSuffix = fmt.Sprintf(" · 权重 %.2f×", item.Coding.PriorityWeight)
 		}
-		mdB.WriteString(fmt.Sprintf("\n**%d. %s** · %s%s\n", i+1, item.Account.Label, item.Preset.ShortName, weightSuffix))
-		plB.WriteString(fmt.Sprintf("\n%d. %s [%s]%s", i+1, item.Account.Label, item.Preset.ShortName, weightSuffix))
+		staleBadgeMd := ""
+		staleBadgePl := ""
+		if item.Coding.Stale {
+			staleBadgeMd = " · ⚠️ **采集失败/历史缓存**"
+			staleBadgePl = " [⚠️采集失败·历史缓存]"
+		}
+		mdB.WriteString(fmt.Sprintf("\n**%d. %s** · %s%s%s\n", i+1, item.Account.Label, item.Preset.ShortName, weightSuffix, staleBadgeMd))
+		plB.WriteString(fmt.Sprintf("\n%d. %s [%s]%s%s", i+1, item.Account.Label, item.Preset.ShortName, weightSuffix, staleBadgePl))
+
+		if item.Coding.Stale {
+			reason := item.Coding.StaleReason
+			if reason == "" {
+				reason = "未能获取到最新额度数据"
+			}
+			age := formatRelativeAge(item.Coding.LastSyncedAt, now)
+			mdB.WriteString(fmt.Sprintf("- 缓存提示：最近采集失败（%s），以下保留 `%s` 缓存\n", reason, age))
+			plB.WriteString(fmt.Sprintf("\n   ⚠️ 采集失败(%s)，以下为%s缓存", reason, age))
+		}
 
 		s5h := formatPct(item.Coding.RemainingPct)
 		if item.Coding.CooldownText != "" {
@@ -514,10 +549,38 @@ func (s *Server) formatQQNodesCard(now time.Time) (md string, plain string) {
 		if email == "" {
 			email = "自动识别"
 		}
-		mdB.WriteString(fmt.Sprintf("\n- **%s**（%s）· %s", name, state, email))
-		plB.WriteString(fmt.Sprintf("\n· %s [%s] %s", name, state, email))
+		warnSuffix := ""
+		if n.LastStatus == "warn" && n.LastMessage != "" {
+			warnSuffix = " · ⚠️ " + n.LastMessage
+		}
+		mdB.WriteString(fmt.Sprintf("\n- **%s**（%s）· %s%s", name, state, email, warnSuffix))
+		plB.WriteString(fmt.Sprintf("\n· %s [%s] %s%s", name, state, email, warnSuffix))
 	}
 	return strings.TrimSpace(mdB.String()), strings.TrimSpace(plB.String())
+}
+
+func formatRelativeAge(iso string, now time.Time) string {
+	if strings.TrimSpace(iso) == "" {
+		return "未同步"
+	}
+	ts, err := time.Parse(time.RFC3339, iso)
+	if err != nil {
+		return "历史"
+	}
+	sec := int64(now.Sub(ts).Seconds())
+	if sec < 0 {
+		sec = 0
+	}
+	if sec < 60 {
+		return "刚刚"
+	}
+	if sec < 3600 {
+		return fmt.Sprintf("%d分钟前", sec/60)
+	}
+	if sec < 86400 {
+		return fmt.Sprintf("%d小时前", sec/3600)
+	}
+	return fmt.Sprintf("%d天前", sec/86400)
 }
 
 func formatPct(v int) string {

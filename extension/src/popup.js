@@ -68,6 +68,38 @@ function setMetric(el, value, pctForTone = null) {
   }
 }
 
+function formatSmokeDiagnostic(smoke) {
+  if (!smoke || !smoke.probe) return '';
+  const p = smoke.probe;
+  const f = smoke.freshness || {};
+  const lines = [
+    `状态: ${f.status || 'unknown'} (fresh=${Boolean(f.fresh)})`,
+    `说明: ${f.reason || ''}`,
+    `步骤: ${(smoke.captureSteps || p.steps || []).join(' → ') || '无'}`,
+    `Loading: saw=${Boolean(p.sawLoading)}, finished=${Boolean(p.loadingFinished)}, timeout=${Boolean(p.timedOutLoading)}, dur=${p.loadingDurationMs || 0}ms, wait=${p.totalWaitMs || 0}ms`,
+  ];
+  if (p.loadingSignature) lines.push(`命中元素: ${p.loadingSignature}`);
+  if (p.initialQuotaText) lines.push(`打开瞬间: ${p.initialQuotaText}`);
+  if (p.finalQuotaText) lines.push(`结束瞬间: ${p.finalQuotaText} (变化=${Boolean(p.quotaChanged)})`);
+  if (p.errorHint) lines.push(`异常文案: ${p.errorHint}`);
+  if (p.headerDebug) lines.push(`标题栏结构: ${p.headerDebug}`);
+
+  const net = p.network;
+  const allEvs = Array.isArray(p.networkEvents) ? p.networkEvents : [];
+  if (net || allEvs.length > 0) {
+    const src = p.networkSource || 'unknown';
+    lines.push(
+      `网络(${src}): 总计=${net?.totalCount ?? allEvs.length}, 业务=${net?.relevantCount ?? 0}, 失败=${net?.failedCount ?? 0}, 在途=${net?.inFlightCount ?? 0}`
+    );
+    for (const ev of allEvs.slice(-10)) {
+      const pathTail = String(ev.url || '').split('/').slice(-2).join('/');
+      const st = ev.inFlight ? 'inFlight' : ev.error ? ev.error : `HTTP ${ev.status ?? '?'}`;
+      lines.push(`  - [${ev.type || 'net'}] ${pathTail} (${st}, ${ev.durMs ?? 0}ms)`);
+    }
+  }
+  return lines.join('\n');
+}
+
 async function render() {
   const cfg = await loadHubConfig();
   const last = await loadLastRun();
@@ -100,15 +132,37 @@ async function render() {
   $('lastSummary').textContent = last.summary || '';
 
   const rep = last.report || {};
-  const c5h = rep.coding?.remainingPct;
-  const cWeek = rep.coding?.weeklyRemainingPct;
+  const smoke = last.smokeProbe || null;
+  const c5h = rep.coding?.remainingPct ?? smoke?.observedCoding?.remainingPct;
+  const cWeek = rep.coding?.weeklyRemainingPct ?? smoke?.observedCoding?.weeklyRemainingPct;
   const vRem = rep.video?.remaining;
 
   setMetric($('m5h'), c5h !== undefined && c5h !== null ? `${c5h}%` : null, c5h ?? null);
   setMetric($('mWeek'), cWeek !== undefined && cWeek !== null ? `${cWeek}%` : null, cWeek ?? null);
   setMetric($('mVid'), vRem !== undefined && vRem !== null ? String(vRem) : null);
 
-  const models = rep.coding?.models || [];
+  if (smoke?.probe) {
+    const banner = $('smokeBanner');
+    const f = smoke.freshness || {};
+    banner.className = 'smoke-banner';
+    if (!f.fresh) {
+      banner.classList.add('warn');
+      banner.textContent = `⚠ ${f.reason || '未确认拿到最新数据'}`;
+    } else if (smoke.probe.sawLoading && smoke.probe.loadingFinished) {
+      banner.classList.add('ok');
+      banner.textContent = `✓ 已捕获 loading 并确认结束 (${smoke.probe.loadingDurationMs}ms · ${smoke.probe.loadingSignature || 'spinner'})`;
+    } else {
+      banner.classList.add('info');
+      banner.textContent = `ℹ ${f.reason || '未检测到 loading 圆圈'}`;
+    }
+    $('smokeBox').classList.remove('hidden');
+    $('smokeText').textContent = formatSmokeDiagnostic(smoke);
+  } else {
+    $('smokeBanner').classList.add('hidden');
+    $('smokeBox').classList.add('hidden');
+  }
+
+  const models = rep.coding?.models?.length ? rep.coding.models : smoke?.observedCoding?.models || [];
   if (models.length > 0) {
     $('lastModels').classList.remove('hidden');
     $('lastModels').innerHTML = models
@@ -173,6 +227,11 @@ $('btnActive').addEventListener('click', async () => {
     btn.disabled = false;
     btn.textContent = '采集当前页';
   }
+});
+
+$('btnCopySmoke').addEventListener('click', async () => {
+  await navigator.clipboard.writeText($('smokeText').textContent || '');
+  toast('已复制冒烟诊断');
 });
 
 $('btnCopyExcerpt').addEventListener('click', async () => {

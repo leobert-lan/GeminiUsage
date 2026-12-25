@@ -273,3 +273,50 @@ func TestBuildPlan_Guardrails_SaturationTimeFloorAndNoLowStatusCliff(t *testing.
 		t.Fatalf("expected elapsed 5h resetAt on ready account to auto-recover to 100%%, got %+v", recovered.Coding)
 	}
 }
+
+func TestBuildPlan_StaleAccountKeepsRankingAndSurfacesCacheFlags(t *testing.T) {
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	settings := model.DefaultSettings()
+
+	accounts := []model.Account{
+		{
+			ID: "stale_top", Label: "缓存优先号", Tier: "ai_pro",
+			Coding: model.CodingQuota{
+				Status:             "ready",
+				RemainingPct:       90,
+				WeeklyRemainingPct: 95,
+				WindowHours:        5,
+				WeeklyResetAt:      now.Add(24 * time.Hour).Format(time.RFC3339),
+				LastSyncedAt:       now.Add(-3 * time.Hour).Format(time.RFC3339),
+				LastAttemptAt:      now.Add(-2 * time.Minute).Format(time.RFC3339),
+				Stale:              true,
+				StaleReason:        "额度面板 loading 超过 15.0s 未结束",
+			},
+		},
+		{
+			ID: "fresh_second", Label: "新鲜次选号", Tier: "ai_pro",
+			Coding: model.CodingQuota{
+				Status:             "ready",
+				RemainingPct:       80,
+				WeeklyRemainingPct: 80,
+				WindowHours:        5,
+				WeeklyResetAt:      now.Add(120 * time.Hour).Format(time.RFC3339),
+				LastSyncedAt:       now.Add(-1 * time.Minute).Format(time.RFC3339),
+			},
+		},
+	}
+
+	plan := BuildPlan(accounts, now, settings, "")
+	// Strategy 2-A: stale account still participates in ranking on its preserved cached values,
+	// while clearly surfacing stale flags to Web UI and QQ Bot.
+	if plan.CodingPlan.Recommended == nil || plan.CodingPlan.Recommended.Account.ID != "stale_top" {
+		t.Fatalf("expected stale_top to stay #1 under 2-A ranking, got %+v", plan.CodingPlan.Recommended)
+	}
+	if !plan.CodingPlan.Recommended.Coding.Stale || !plan.CodingPlan.HasStaleAccounts || plan.Summary.CodingStaleCount != 1 {
+		t.Fatalf("expected stale flags surfaced: recStale=%v hasStale=%v count=%d",
+			plan.CodingPlan.Recommended.Coding.Stale, plan.CodingPlan.HasStaleAccounts, plan.Summary.CodingStaleCount)
+	}
+	if len(plan.Suggestions) == 0 || plan.Suggestions[0].Level != "warning" {
+		t.Fatalf("expected warning suggestion when top recommendation is cached, got %+v", plan.Suggestions)
+	}
+}

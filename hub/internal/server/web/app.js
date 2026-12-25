@@ -100,21 +100,33 @@
     const bc = plan.codingPlan.recommended;
     const nr = plan.codingPlan.nextRecovery;
     const bv = plan.videoPlan.recommended;
+    const staleCount = plan.summary?.codingStaleCount || 0;
 
     let codingNameHtml;
     let codingMetaHtml;
+    let codingKickerBadge = '';
     if (bc) {
       const parts = [];
       if (bc.coding.remainingPct >= 0) parts.push(`5H ${bc.coding.remainingPct}%`);
       if (bc.coding.weeklyRemainingPct >= 0) parts.push(`周池 ${bc.coding.weeklyRemainingPct}%`);
       if (bc.coding.priorityWeight > 0) parts.push(`权重 ${bc.coding.priorityWeight.toFixed(2)}×`);
-      codingNameHtml = `<span class="dec-name">${esc(bc.account.label)}</span>`;
-      codingMetaHtml = `<span class="dec-meta">${esc(parts.join(' · '))}</span>`;
+      const recStaleBadge = bc.coding.stale
+        ? `<span class="cache-pill" title="${esc(bc.coding.staleReason || '最近一次采集未拿到最新数据')}">历史缓存</span>`
+        : '';
+      if (!bc.coding.stale && staleCount > 0) {
+        codingKickerBadge = `<span class="cache-pill soft">含 ${staleCount} 个缓存账号</span>`;
+      }
+      if (bc.coding.stale && bc.coding.lastSyncedAt) {
+        parts.push(`缓存自 ${relTime(bc.coding.lastSyncedAt)}`);
+      }
+      codingNameHtml = `<span class="dec-name-wrap"><span class="dec-name">${esc(bc.account.label)}</span>${recStaleBadge}</span>`;
+      codingMetaHtml = `<span class="dec-meta ${bc.coding.stale ? 'warn' : ''}">${esc(parts.join(' · '))}</span>`;
     } else if (nr) {
       const wait = nr.coding.weeklyRemainingPct === 0 && nr.coding.weeklyCooldownText
         ? nr.coding.weeklyCooldownText
         : nr.coding.cooldownText;
-      codingNameHtml = `<span class="dec-name muted">全部冷却中</span>`;
+      const nrStaleBadge = nr.coding.stale ? `<span class="cache-pill">历史缓存</span>` : '';
+      codingNameHtml = `<span class="dec-name-wrap"><span class="dec-name muted">全部冷却中</span>${nrStaleBadge}</span>`;
       codingMetaHtml = `<span class="dec-meta bad">最快 ${esc(nr.account.label)}${wait ? ` (${esc(wait)})` : ''}</span>`;
     } else {
       codingNameHtml = `<span class="dec-name muted">等待采集真实额度</span>`;
@@ -137,7 +149,10 @@
 
     $('decisionBar').innerHTML = `
       <div class="dec-cell">
-        <span class="dec-kicker">编程首选</span>
+        <div class="dec-kicker-row">
+          <span class="dec-kicker">编程首选</span>
+          ${codingKickerBadge}
+        </div>
         <div class="dec-main">${codingNameHtml}${codingMetaHtml}</div>
       </div>
       <div class="dec-cell">
@@ -204,9 +219,10 @@
               </div>`;
             }
 
+            const nodeDotCls = !n.online ? '' : n.lastStatus === 'warn' ? 'warn' : 'ok';
             return `<div class="node-row ${n.online ? '' : 'offline'}" data-node-id="${esc(n.nodeId)}">
               <div class="node-info">
-                <span class="dot ${n.online ? 'ok' : ''}"></span>
+                <span class="dot ${nodeDotCls}"></span>
                 <div class="node-text">
                   <div class="node-title-row">
                     <span class="node-name">${esc(displayName)}</span>
@@ -240,7 +256,25 @@
     $('authBar').classList.add('hidden');
     const { plan, nodes = [], sentinel = {} } = d;
 
-    $('syncAge').textContent = relTime(d.updatedAt);
+    // 顶栏同步时间只统计确认新鲜的真实同步时刻，避免采集失败推进 UpdatedAt 误导为“刚刚同步”。
+    let latestConfirmedIso = '';
+    let latestConfirmedMs = 0;
+    for (const item of plan.evaluated || []) {
+      for (const ts of [item.account?.coding?.lastSyncedAt, item.account?.video?.lastSyncedAt]) {
+        if (!ts) continue;
+        const ms = Date.parse(ts);
+        if (Number.isFinite(ms) && ms > latestConfirmedMs) {
+          latestConfirmedMs = ms;
+          latestConfirmedIso = ts;
+        }
+      }
+    }
+    const staleCount = plan.summary?.codingStaleCount || 0;
+    const syncAgeEl = $('syncAge');
+    syncAgeEl.className = `sync-age${staleCount > 0 ? ' warn' : ''}`;
+    syncAgeEl.textContent = staleCount > 0
+      ? `${latestConfirmedIso ? `上次同步 ${relTime(latestConfirmedIso)}` : '未同步'} · ${staleCount} 项缓存警告`
+      : relTime(latestConfirmedIso || d.updatedAt);
     renderNodes(nodes);
     renderDecision(plan);
 
@@ -265,7 +299,21 @@
         const syncIso = a.coding.lastSyncedAt || a.video.lastSyncedAt;
         const subParts = [];
         if (a.email) subParts.push(a.email);
-        if (syncIso) subParts.push(relTime(syncIso));
+        if (c.stale) {
+          subParts.push(a.coding.lastSyncedAt ? `上次成功 ${relTime(a.coding.lastSyncedAt)}` : '尚无成功同步');
+        } else if (syncIso) {
+          subParts.push(relTime(syncIso));
+        }
+
+        const staleTagHtml = c.stale
+          ? `<span class="stale-tag" title="${esc(c.staleReason || '最近一次采集未拿到最新数据')}">采集失败 · 历史缓存</span>`
+          : '';
+        const staleStripHtml = c.stale
+          ? `<div class="stale-strip">
+              <span class="stale-strip-icon" aria-hidden="true">⚠</span>
+              <span class="stale-strip-text">最近采集失败${c.lastAttemptAt ? `（${esc(relTime(c.lastAttemptAt))}）` : ''}：${esc(c.staleReason || '未获取到最新数据')} · 以下保留历史缓存</span>
+            </div>`
+          : '';
 
         const reset5h = c.cooldownText ? `${c.cooldownText}` : '';
         const resetW = c.weeklyCooldownText ? `${c.weeklyCooldownText}` : '';
@@ -299,26 +347,29 @@
           creditsHtml = `<span class="credits-val unk">未采集</span>`;
         }
 
-        // Only surface diagnostic excerpt when quota is still uncaptured
-        const diagHtml = !c.known && a.lastRawExcerpt
+        // Surface diagnostic excerpt when quota is uncaptured or latest capture failed
+        const diagHtml = (!c.known || c.stale) && a.lastRawExcerpt
           ? `<details class="diag">
-              <summary>未命中额度数字 · 查看抓取原文</summary>
+              <summary>${c.stale ? '最近采集失败 · 查看抓取原文' : '未命中额度数字 · 查看抓取原文'}</summary>
               <div class="excerpt">${esc(a.lastRawExcerpt)}</div>
             </details>`
           : '';
 
-        return `<article class="acc-card ${a.id === topPickId ? 'top-pick' : ''}" data-id="${esc(a.id)}">
+        return `<article class="acc-card ${a.id === topPickId ? 'top-pick' : ''} ${c.stale ? 'is-stale' : ''}" data-id="${esc(a.id)}">
           <div class="acc-head">
             <div class="acc-id">
               <div class="acc-title-row">
-                <span class="dot ${statusDotClass(c)}"></span>
+                <span class="dot ${c.stale ? 'warn' : statusDotClass(c)}"></span>
                 <span class="acc-name">${esc(a.label)}</span>
                 <span class="tier-tag ${preset.id === 'ai_ultra' ? 'ultra' : ''}">${esc(preset.shortName)}</span>
+                ${staleTagHtml}
               </div>
               <div class="acc-sub">${esc(subParts.join(' · ') || '尚未同步')}</div>
             </div>
             <button class="acc-edit" type="button" data-edit="${esc(a.id)}">校准</button>
           </div>
+
+          ${staleStripHtml}
 
           <div class="quota-rows">
             ${renderMeterRow('5H 额度', c.remainingPct, reset5h)}

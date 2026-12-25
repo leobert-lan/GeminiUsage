@@ -60,6 +60,11 @@ type EvaluatedCoding struct {
 	WeeklyCooldownMs    int64                  `json:"weeklyCooldownMs"`
 	WeeklyCooldownText  string                 `json:"weeklyCooldownText"`
 	AutoRecovered       bool                   `json:"autoRecovered"`
+	Stale               bool                   `json:"stale"`
+	StaleReason         string                 `json:"staleReason,omitempty"`
+	LastSyncedAt        string                 `json:"lastSyncedAt,omitempty"`
+	LastAttemptAt       string                 `json:"lastAttemptAt,omitempty"`
+	LastFreshStatus     string                 `json:"lastFreshStatus,omitempty"`
 	FiveHourRate        float64                `json:"fiveHourRate"`     // %/h remaining in effective 5h horizon (0 if unknown)
 	WeeklyRatePerDay    float64                `json:"weeklyRatePerDay"` // %/day remaining in effective weekly horizon (0 if unknown)
 	FiveHourDensity     float64                `json:"fiveHourDensity"`  // normalized pace ratio vs uniform 5h burn (1.0 = full untouched)
@@ -95,15 +100,17 @@ type Summary struct {
 	CodingLowCount            int `json:"codingLowCount"`
 	CodingCooldownCount       int `json:"codingCooldownCount"`
 	CodingUnknownCount        int `json:"codingUnknownCount"`
+	CodingStaleCount          int `json:"codingStaleCount"`
 	TotalVideoRemaining       int `json:"totalVideoRemaining"`
 	TotalVideoMonthly         int `json:"totalVideoMonthly"`
 	ExpiringVideoCreditsTotal int `json:"expiringVideoCreditsTotal"`
 }
 
 type CodingPlan struct {
-	Recommended  *EvaluatedAccount  `json:"recommended,omitempty"`
-	NextRecovery *EvaluatedAccount  `json:"nextRecovery,omitempty"`
-	Ranking      []EvaluatedAccount `json:"ranking"`
+	Recommended      *EvaluatedAccount  `json:"recommended,omitempty"`
+	NextRecovery     *EvaluatedAccount  `json:"nextRecovery,omitempty"`
+	HasStaleAccounts bool               `json:"hasStaleAccounts"`
+	Ranking          []EvaluatedAccount `json:"ranking"`
 }
 
 type VideoPlan struct {
@@ -344,6 +351,11 @@ func EvaluateAccount(acc model.Account, now time.Time, settings model.Settings) 
 			WeeklyCooldownMs:    weeklyCooldownMs,
 			WeeklyCooldownText:  FormatDuration(weeklyCooldownMs),
 			AutoRecovered:       autoRecovered,
+			Stale:               acc.Coding.Stale,
+			StaleReason:         acc.Coding.StaleReason,
+			LastSyncedAt:        acc.Coding.LastSyncedAt,
+			LastAttemptAt:       acc.Coding.LastAttemptAt,
+			LastFreshStatus:     acc.Coding.LastFreshStatus,
 			FiveHourRate:        fiveHourRate,
 			WeeklyRatePerDay:    weeklyRatePerDay,
 			FiveHourDensity:     fiveHourDensity,
@@ -481,6 +493,9 @@ func BuildPlan(accounts []model.Account, now time.Time, settings model.Settings,
 		default:
 			summary.CodingUnknownCount++
 		}
+		if ev.Coding.Stale {
+			summary.CodingStaleCount++
+		}
 		if ev.Video.Known {
 			summary.TotalVideoRemaining += ev.Video.Remaining
 			summary.TotalVideoMonthly += ev.Video.MonthlyTotal
@@ -524,6 +539,9 @@ func BuildPlan(accounts []model.Account, now time.Time, settings model.Settings,
 			if bestCoding.Coding.PriorityWeight > 0 {
 				parts = append(parts, fmt.Sprintf("权重 %.2f×", bestCoding.Coding.PriorityWeight))
 			}
+			if bestCoding.Coding.Stale {
+				parts = append(parts, "含历史缓存")
+			}
 			detail := joinDot(parts)
 			if nextRecovery != nil {
 				recText := FormatDuration(effectiveRecoveryMs(nextRecovery.Coding))
@@ -532,7 +550,7 @@ func BuildPlan(accounts []model.Account, now time.Time, settings model.Settings,
 				}
 			}
 			level := "success"
-			if bestCoding.Coding.Status == "low" {
+			if bestCoding.Coding.Status == "low" || bestCoding.Coding.Stale {
 				level = "warning"
 			}
 			suggestions = append(suggestions, Suggestion{
@@ -580,9 +598,10 @@ func BuildPlan(accounts []model.Account, now time.Time, settings model.Settings,
 		Evaluated: evaluated,
 		Summary:   summary,
 		CodingPlan: CodingPlan{
-			Recommended:  bestCoding,
-			NextRecovery: nextRecovery,
-			Ranking:      codingRanking,
+			Recommended:      bestCoding,
+			NextRecovery:     nextRecovery,
+			HasStaleAccounts: summary.CodingStaleCount > 0,
+			Ranking:          codingRanking,
 		},
 		VideoPlan: VideoPlan{
 			Recommended:    bestVideo,

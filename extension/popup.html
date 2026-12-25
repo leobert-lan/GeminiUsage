@@ -43,9 +43,16 @@
         <div class="metric"><span class="m-lbl">AI 积分</span><strong id="mVid">—</strong></div>
       </div>
 
+      <div id="smokeBanner" class="smoke-banner hidden"></div>
       <div id="lastModels" class="models hidden"></div>
       <div id="lastSummary" class="summary muted xs">点击「采集当前页」或「后台全量采集」</div>
       <ul id="lastEntries" class="log-list hidden"></ul>
+
+      <details id="smokeBox" class="diag hidden">
+        <summary>查看 Loading 冒烟诊断</summary>
+        <pre id="smokeText" class="excerpt"></pre>
+        <button id="btnCopySmoke" class="btn xs" type="button" style="margin-top:6px;">复制冒烟诊断</button>
+      </details>
 
       <details id="excerptBox" class="diag hidden">
         <summary>查看页面原文片段</summary>

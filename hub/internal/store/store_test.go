@@ -198,3 +198,113 @@ func TestNodeManagement_RenamePinDeleteAndPruneOffline(t *testing.T) {
 		t.Fatalf("expected 0 nodes after delete, got %d", len(nodesAfterDelete))
 	}
 }
+
+func TestApplyReport_StalePreservesOldValuesAndRecoversOnFresh(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	// 1. Confirmed fresh capture
+	r5h, rWeek := 86, 96
+	freshTrue := true
+	acc1, _, err := st.ApplyReport(model.ReportRequest{
+		NodeID:    "pc_main",
+		NodeLabel: "办公电脑",
+		Account:   model.ReportAccountInput{Email: "alice@gmail.com", Tier: "ai_pro"},
+		Coding: &model.ReportCodingInput{
+			RemainingPct:       &r5h,
+			WeeklyRemainingPct: &rWeek,
+			Source:             "antigravity_web",
+			Fresh:              &freshTrue,
+			FreshStatus:        "fresh",
+		},
+	}, t0)
+	if err != nil {
+		t.Fatalf("fresh report: %v", err)
+	}
+	if acc1.Coding.Stale || acc1.Coding.RemainingPct != 86 || acc1.Coding.WeeklyRemainingPct != 96 {
+		t.Fatalf("unexpected initial fresh coding: %+v", acc1.Coding)
+	}
+
+	// 2. Stale capture (loading timeout) MUST preserve old percentages & LastSyncedAt even if dummy values were sent
+	t1 := t0.Add(2 * time.Hour)
+	bad5h, badWeek := 10, 20
+	freshFalse := false
+	acc2, _, err := st.ApplyReport(model.ReportRequest{
+		NodeID:  "pc_main",
+		Account: model.ReportAccountInput{Email: "alice@gmail.com"},
+		Coding: &model.ReportCodingInput{
+			RemainingPct:       &bad5h,
+			WeeklyRemainingPct: &badWeek,
+			Source:             "antigravity_web",
+			Fresh:              &freshFalse,
+			FreshStatus:        "stale_loading_timeout",
+			StaleReason:        "额度面板 loading 超过 15.0s 未结束，当前页面仅为旧缓存",
+		},
+	}, t1)
+	if err != nil {
+		t.Fatalf("stale report: %v", err)
+	}
+	if !acc2.Coding.Stale {
+		t.Fatalf("expected Stale=true after failed capture")
+	}
+	if acc2.Coding.RemainingPct != 86 || acc2.Coding.WeeklyRemainingPct != 96 {
+		t.Fatalf("stale capture must preserve old quota (86/96), got %d/%d", acc2.Coding.RemainingPct, acc2.Coding.WeeklyRemainingPct)
+	}
+	if acc2.Coding.LastSyncedAt != t0.Format(time.RFC3339) {
+		t.Fatalf("stale capture must not advance LastSyncedAt, got %q want %q", acc2.Coding.LastSyncedAt, t0.Format(time.RFC3339))
+	}
+	if acc2.Coding.LastAttemptAt != t1.Format(time.RFC3339) {
+		t.Fatalf("expected LastAttemptAt=%q, got %q", t1.Format(time.RFC3339), acc2.Coding.LastAttemptAt)
+	}
+	_, nodes1 := st.Snapshot(t1)
+	if len(nodes1) != 1 || nodes1[0].LastStatus != "warn" {
+		t.Fatalf("expected node status=warn on stale report, got %+v", nodes1)
+	}
+
+	// 3. Login-expired stale report with empty email maps to same node's account without creating a duplicate
+	t2 := t1.Add(30 * time.Minute)
+	_, isNewLogin, err := st.ApplyReport(model.ReportRequest{
+		NodeID:  "pc_main",
+		Account: model.ReportAccountInput{Email: ""},
+		Coding: &model.ReportCodingInput{
+			Source:      "antigravity_web",
+			Fresh:       &freshFalse,
+			FreshStatus: "login_required",
+			StaleReason: "跳转到登录/验证页，请先在本 Profile 手动登录",
+		},
+	}, t2)
+	if err != nil || isNewLogin {
+		t.Fatalf("expected login-expired stale report to match existing account (isNew=%v, err=%v)", isNewLogin, err)
+	}
+	snap2, _ := st.Snapshot(t2)
+	if len(snap2.Accounts) != 1 || snap2.Accounts[0].Coding.RemainingPct != 86 || !snap2.Accounts[0].Coding.Stale {
+		t.Fatalf("unexpected accounts after email-less stale report: %+v", snap2.Accounts)
+	}
+
+	// 4. Subsequent fresh report updates values and clears stale state
+	t3 := t2.Add(30 * time.Minute)
+	new5h, newWeek := 72, 90
+	acc3, _, err := st.ApplyReport(model.ReportRequest{
+		NodeID:  "pc_main",
+		Account: model.ReportAccountInput{Email: "alice@gmail.com"},
+		Coding: &model.ReportCodingInput{
+			RemainingPct:       &new5h,
+			WeeklyRemainingPct: &newWeek,
+			Source:             "antigravity_web",
+			Fresh:              &freshTrue,
+			FreshStatus:        "fresh",
+		},
+	}, t3)
+	if err != nil {
+		t.Fatalf("recovery fresh report: %v", err)
+	}
+	if acc3.Coding.Stale || acc3.Coding.StaleReason != "" || acc3.Coding.RemainingPct != 72 || acc3.Coding.WeeklyRemainingPct != 90 {
+		t.Fatalf("expected stale cleared and new quota applied, got %+v", acc3.Coding)
+	}
+	if acc3.Coding.LastSyncedAt != t3.Format(time.RFC3339) {
+		t.Fatalf("expected LastSyncedAt updated to %q, got %q", t3.Format(time.RFC3339), acc3.Coding.LastSyncedAt)
+	}
+}

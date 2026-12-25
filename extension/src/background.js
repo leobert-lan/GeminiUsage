@@ -214,12 +214,223 @@ export async function syncAlarms() {
   }
 }
 
-async function readTabSnapshot(tabId) {
-  const results = await chrome.scripting.executeScript({
-    target: { tabId },
-    files: ['src/contentCapture.js'],
-  });
-  return results?.[0]?.result || null;
+// Self-contained MAIN-world read-only network probe (injected right before Antigravity capture and restored in finally).
+// Never reads cookies, tokens, headers, request payloads, or response bodies.
+function startMainNetProbeInPage() {
+  try {
+    if (window.__agyUsageNetProbe?.uninstall) {
+      window.__agyUsageNetProbe.uninstall();
+    }
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    const origFetch = window.fetch;
+    const t0 = performance.now();
+    const events = [];
+    const ignoredBizRe =
+      /\/(?:ListInstances|RecordClientEvent|PollSignalingMessages|ListConversations)\b|play\.google\.com\/log/i;
+    let inFlightBiz = 0;
+
+    const syncDataset = () => {
+      try {
+        if (document.documentElement) {
+          document.documentElement.dataset.agyNetInflight = String(Math.max(0, inFlightBiz));
+        }
+      } catch {
+        // ignore
+      }
+    };
+    const cleanUrl = (u) => String(u || '').split('?')[0];
+    const pushEvent = (ev) => {
+      if (events.length < 60) events.push(ev);
+    };
+
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__agyNetMeta = { method: String(method || 'GET').toUpperCase(), url: cleanUrl(url) };
+      return origOpen.apply(this, arguments);
+    };
+
+    XMLHttpRequest.prototype.send = function () {
+      const meta = this.__agyNetMeta || { method: 'GET', url: '' };
+      const isBiz = Boolean(meta.url) && !ignoredBizRe.test(meta.url);
+      const startMs = Math.round(performance.now() - t0);
+      const rec = {
+        url: meta.url,
+        method: meta.method,
+        type: 'xhr',
+        startMs,
+        durMs: 0,
+        status: null,
+        error: '',
+        inFlight: true,
+      };
+      pushEvent(rec);
+      if (isBiz) {
+        inFlightBiz += 1;
+        syncDataset();
+      }
+      let settled = false;
+      const done = (errMsg) => {
+        if (settled) return;
+        settled = true;
+        rec.inFlight = false;
+        rec.durMs = Math.max(0, Math.round(performance.now() - t0) - startMs);
+        rec.status = typeof this.status === 'number' ? this.status : 0;
+        if (errMsg) rec.error = errMsg;
+        if (isBiz) {
+          inFlightBiz = Math.max(0, inFlightBiz - 1);
+          syncDataset();
+        }
+      };
+      this.addEventListener('loadend', () => done(''));
+      this.addEventListener('error', () => done('network_error'));
+      this.addEventListener('timeout', () => done('timeout'));
+      this.addEventListener('abort', () => done('aborted'));
+      return origSend.apply(this, arguments);
+    };
+
+    window.fetch = function (input, init) {
+      const rawUrl = typeof input === 'string' ? input : input?.url || '';
+      const url = cleanUrl(rawUrl);
+      const method = String(init?.method || (typeof input === 'object' && input?.method) || 'GET').toUpperCase();
+      const isBiz = Boolean(url) && !ignoredBizRe.test(url);
+      const startMs = Math.round(performance.now() - t0);
+      const rec = {
+        url,
+        method,
+        type: 'fetch',
+        startMs,
+        durMs: 0,
+        status: null,
+        error: '',
+        inFlight: true,
+      };
+      pushEvent(rec);
+      if (isBiz) {
+        inFlightBiz += 1;
+        syncDataset();
+      }
+      const finish = (status, errMsg) => {
+        rec.inFlight = false;
+        rec.durMs = Math.max(0, Math.round(performance.now() - t0) - startMs);
+        rec.status = status;
+        if (errMsg) rec.error = errMsg;
+        if (isBiz) {
+          inFlightBiz = Math.max(0, inFlightBiz - 1);
+          syncDataset();
+        }
+      };
+      try {
+        return origFetch.apply(this, arguments).then(
+          (res) => {
+            finish(typeof res?.status === 'number' ? res.status : 0, '');
+            return res;
+          },
+          (err) => {
+            finish(0, String(err?.name || err?.message || 'fetch_error').slice(0, 60));
+            throw err;
+          }
+        );
+      } catch (err) {
+        finish(0, String(err?.name || err?.message || 'fetch_error').slice(0, 60));
+        throw err;
+      }
+    };
+
+    syncDataset();
+    window.__agyUsageNetProbe = {
+      uninstall() {
+        XMLHttpRequest.prototype.open = origOpen;
+        XMLHttpRequest.prototype.send = origSend;
+        window.fetch = origFetch;
+        try {
+          delete document.documentElement.dataset.agyNetInflight;
+        } catch {
+          // ignore
+        }
+        delete window.__agyUsageNetProbe;
+        return { installed: true, events: events.slice() };
+      },
+    };
+    return { installed: true };
+  } catch (err) {
+    return { installed: false, error: String(err?.message || err) };
+  }
+}
+
+function stopMainNetProbeInPage() {
+  try {
+    if (window.__agyUsageNetProbe?.uninstall) {
+      return window.__agyUsageNetProbe.uninstall();
+    }
+    try {
+      delete document.documentElement.dataset.agyNetInflight;
+    } catch {
+      // ignore
+    }
+    return { installed: false, events: [] };
+  } catch (err) {
+    return { installed: false, events: [], error: String(err?.message || err) };
+  }
+}
+
+async function readTabSnapshot(tabId, tabUrl = '') {
+  const isAntigravity = /antigravity\.google/i.test(String(tabUrl || ''));
+  let mainProbeStarted = false;
+
+  if (isAntigravity) {
+    try {
+      const startRes = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        func: startMainNetProbeInPage,
+      });
+      mainProbeStarted = Boolean(startRes?.[0]?.result?.installed);
+    } catch (err) {
+      console.warn('[GeminiUsage] MAIN net probe unavailable, falling back to performance API:', err?.message || err);
+    }
+  }
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['src/usageLoadingGuard.js'],
+    });
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['src/contentCapture.js'],
+    });
+    const snapshot = results?.[0]?.result || null;
+
+    if (mainProbeStarted) {
+      mainProbeStarted = false;
+      try {
+        const stopRes = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: 'MAIN',
+          func: stopMainNetProbeInPage,
+        });
+        const netData = stopRes?.[0]?.result;
+        if (snapshot && Array.isArray(netData?.events)) {
+          snapshot.networkEvents = netData.events;
+        }
+      } catch (err) {
+        console.warn('[GeminiUsage] MAIN net probe stop failed:', err?.message || err);
+      }
+    }
+    return snapshot;
+  } finally {
+    if (mainProbeStarted) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          world: 'MAIN',
+          func: stopMainNetProbeInPage,
+        });
+      } catch {
+        // ignore cleanup failure if tab closed
+      }
+    }
+  }
 }
 
 async function captureBackgroundUrl(url) {
@@ -242,7 +453,7 @@ async function captureBackgroundUrl(url) {
       };
     }
 
-    const snapshot = await readTabSnapshot(tabId);
+    const snapshot = await readTabSnapshot(tabId, freshTab.url || url);
     if (!snapshot) {
       return { status: 'no_data', url, at, parsed: null, message: '未能读取页面文本' };
     }
@@ -298,20 +509,38 @@ function buildReportFromParsedList(cfg, parsedItems, { commandId = '', preferPar
     if (!parsed) continue;
     if (parsed.rawExcerpt) excerpts.push(`[${parsed.pageKind}] ${parsed.rawExcerpt}`);
 
-    if (
-      parsed.codingQuota.remainingPct !== null ||
-      parsed.codingQuota.weeklyRemainingPct !== null ||
-      parsed.codingCooldownMinutes !== null ||
-      parsed.weeklyCooldownMinutes !== null ||
-      parsed.codingQuota.models.length > 0
-    ) {
+    const isStaleAntigravity =
+      parsed.pageKind === 'antigravity_web' &&
+      Boolean(parsed.usageFreshness) &&
+      !parsed.usageFreshness.fresh;
+    const hasFreshCodingData =
+      !isStaleAntigravity &&
+      (parsed.codingQuota.remainingPct !== null ||
+        parsed.codingQuota.weeklyRemainingPct !== null ||
+        parsed.codingCooldownMinutes !== null ||
+        parsed.weeklyCooldownMinutes !== null ||
+        parsed.codingQuota.models.length > 0);
+
+    if (hasFreshCodingData) {
+      const prevFresh = report.coding && report.coding.fresh !== false ? report.coding : {};
       report.coding = {
-        ...(report.coding || {}),
-        remainingPct: parsed.codingQuota.remainingPct ?? report.coding?.remainingPct,
-        weeklyRemainingPct: parsed.codingQuota.weeklyRemainingPct ?? report.coding?.weeklyRemainingPct,
-        cooldownMinutes: parsed.codingCooldownMinutes ?? report.coding?.cooldownMinutes,
-        weeklyCooldownMinutes: parsed.weeklyCooldownMinutes ?? report.coding?.weeklyCooldownMinutes,
-        models: parsed.codingQuota.models.length > 0 ? parsed.codingQuota.models : report.coding?.models,
+        ...prevFresh,
+        remainingPct: parsed.codingQuota.remainingPct ?? prevFresh.remainingPct,
+        weeklyRemainingPct: parsed.codingQuota.weeklyRemainingPct ?? prevFresh.weeklyRemainingPct,
+        cooldownMinutes: parsed.codingCooldownMinutes ?? prevFresh.cooldownMinutes,
+        weeklyCooldownMinutes: parsed.weeklyCooldownMinutes ?? prevFresh.weeklyCooldownMinutes,
+        models: parsed.codingQuota.models.length > 0 ? parsed.codingQuota.models : prevFresh.models,
+        source: parsed.pageKind,
+        fresh: true,
+        freshStatus: parsed.usageFreshness?.status || 'fresh',
+        staleReason: '',
+      };
+    } else if (isStaleAntigravity && (!report.coding || report.coding.fresh === false)) {
+      // 显式向总端上报「采集失败 / 未确认最新」，总端严格保留历史额度与上次同步时间并醒目标注。
+      report.coding = {
+        fresh: false,
+        freshStatus: parsed.usageFreshness?.status || 'stale',
+        staleReason: parsed.usageFreshness?.reason || '未获取到最新额度数据',
         source: parsed.pageKind,
       };
     }
@@ -366,6 +595,23 @@ function buildReportsFromParsedList(cfg, parsedItems, { commandId = '' } = {}) {
   });
 }
 
+function buildSmokeProbeRecord(parsed) {
+  if (!parsed || !parsed.usageProbe) return null;
+  return {
+    at: new Date().toISOString(),
+    url: parsed.url || '',
+    email: parsed.email || '',
+    freshness: parsed.usageFreshness || null,
+    probe: parsed.usageProbe,
+    captureSteps: parsed.captureSteps || [],
+    observedCoding: {
+      remainingPct: parsed.codingQuota?.remainingPct ?? null,
+      weeklyRemainingPct: parsed.codingQuota?.weeklyRemainingPct ?? null,
+      models: parsed.codingQuota?.models || [],
+    },
+  };
+}
+
 export async function runCollectorSweep({ commandId = '', forceReport = false } = {}) {
   if (isRunning) {
     console.log('[GeminiUsage] sweep skipped (already running), commandId=', commandId);
@@ -394,9 +640,43 @@ export async function runCollectorSweep({ commandId = '', forceReport = false } 
         loginCount += 1;
         entries.push({ url: urls[i], status: 'login_required', message: res.message, at: res.at });
         console.warn('[GeminiUsage] page login_required:', urls[i], `${elapsedSec}s`);
+        if (/antigravity\.google/i.test(urls[i])) {
+          parsedList.push({
+            url: urls[i],
+            pageKind: 'antigravity_web',
+            email: null,
+            tier: null,
+            videoCredits: { remaining: null, monthlyTotal: null },
+            codingQuota: { remainingPct: null, weeklyRemainingPct: null, models: [] },
+            resetDate: null,
+            codingCooldownMinutes: null,
+            weeklyCooldownMinutes: null,
+            captureSteps: ['login_required'],
+            usageFreshness: { status: 'login_required', fresh: false, reason: res.message },
+            rawExcerpt: '',
+            signals: [],
+          });
+        }
       } else if (res.status !== 'ok' || !res.parsed) {
         entries.push({ url: urls[i], status: res.status, message: res.message, at: res.at });
         console.warn('[GeminiUsage] page error:', urls[i], res.status, res.message, `${elapsedSec}s`);
+        if (/antigravity\.google/i.test(urls[i])) {
+          parsedList.push({
+            url: urls[i],
+            pageKind: 'antigravity_web',
+            email: null,
+            tier: null,
+            videoCredits: { remaining: null, monthlyTotal: null },
+            codingQuota: { remainingPct: null, weeklyRemainingPct: null, models: [] },
+            resetDate: null,
+            codingCooldownMinutes: null,
+            weeklyCooldownMinutes: null,
+            captureSteps: ['capture_error'],
+            usageFreshness: { status: res.status || 'error', fresh: false, reason: res.message },
+            rawExcerpt: '',
+            signals: [],
+          });
+        }
       } else {
         parsedList.push(res.parsed);
         const hasSignal =
@@ -406,6 +686,10 @@ export async function runCollectorSweep({ commandId = '', forceReport = false } 
           res.parsed.codingCooldownMinutes !== null ||
           res.parsed.weeklyCooldownMinutes !== null ||
           res.parsed.resetDate !== null;
+        const isStaleAntigravity =
+          res.parsed.pageKind === 'antigravity_web' &&
+          Boolean(res.parsed.usageFreshness) &&
+          !res.parsed.usageFreshness.fresh;
         console.log('[GeminiUsage] page parsed:', {
           url: urls[i],
           elapsedSec,
@@ -413,11 +697,27 @@ export async function runCollectorSweep({ commandId = '', forceReport = false } 
           c5h: res.parsed.codingQuota.remainingPct,
           week: res.parsed.codingQuota.weeklyRemainingPct,
           video: res.parsed.videoCredits.remaining,
+          freshness: res.parsed.usageFreshness?.status || 'n/a',
           steps: res.parsed.captureSteps,
         });
-        if (hasSignal) {
+        if (isStaleAntigravity) {
+          entries.push({
+            url: urls[i],
+            status: 'stale',
+            message: `疑似旧缓存未覆盖：${res.parsed.usageFreshness.reason} (${elapsedSec}s)`,
+            at: res.at,
+          });
+        } else if (hasSignal) {
           okCount += 1;
-          entries.push({ url: urls[i], status: 'ok', message: `${res.parsed.signals.join(' · ')} (${elapsedSec}s)`, at: res.at });
+          const freshTag = res.parsed.usageProbe?.sawLoading
+            ? ` · loading ${res.parsed.usageProbe.loadingDurationMs}ms`
+            : '';
+          entries.push({
+            url: urls[i],
+            status: 'ok',
+            message: `${res.parsed.signals.join(' · ')}${freshTag} (${elapsedSec}s)`,
+            at: res.at,
+          });
         } else {
           const stepHint = res.parsed.captureSteps?.length ? `（步骤: ${res.parsed.captureSteps.join(' → ')}）` : '';
           entries.push({
@@ -454,11 +754,13 @@ export async function runCollectorSweep({ commandId = '', forceReport = false } 
       }
     }
 
+    const agyParsed = parsedList.find((p) => p?.usageProbe);
     const run = await saveLastRun({
       at: new Date().toISOString(),
       summary: `检查 ${urls.length} 页 · 命中 ${okCount} · 需登录 ${loginCount} · ${hubStatus}`,
       report: primaryReport,
       entries,
+      smokeProbe: buildSmokeProbeRecord(agyParsed),
     });
     return { skipped: false, run };
   } finally {
@@ -473,11 +775,15 @@ export async function runActiveTabCapture() {
     throw new Error('请先切到已打开的 antigravity.google.com 或 flow.google 标签页');
   }
 
-  const snapshot = await readTabSnapshot(tab.id);
+  const snapshot = await readTabSnapshot(tab.id, tab.url);
   if (!snapshot) throw new Error('未能读取当前标签页文本');
 
   const parsed = parseGooglePageSnapshot(snapshot, new Date());
   const report = buildReportFromParsedList(cfg, [parsed], { preferParsedEmail: true });
+  const isStaleAntigravity =
+    parsed.pageKind === 'antigravity_web' &&
+    Boolean(parsed.usageFreshness) &&
+    !parsed.usageFreshness.fresh;
   const hasQuotaSignal =
     parsed.codingQuota.remainingPct !== null ||
     parsed.codingQuota.weeklyRemainingPct !== null ||
@@ -486,20 +792,27 @@ export async function runActiveTabCapture() {
   let hubStatus = '仅本地解析（未填总端地址）';
   if (cfg.hubUrl) {
     await postHubReport(cfg, report);
-    hubStatus = '已上报总端';
+    hubStatus = isStaleAntigravity ? '已通知总端保留历史缓存并标注' : '已上报总端';
   }
 
   const run = await saveLastRun({
     at: new Date().toISOString(),
-    summary: hasQuotaSignal ? `当前页采集成功 · ${hubStatus}` : `当前页未命中额度 · ${hubStatus}`,
+    summary: isStaleAntigravity
+      ? `采集未确认最新 · ${hubStatus}`
+      : hasQuotaSignal
+        ? `当前页采集成功 · ${hubStatus}`
+        : `当前页未命中额度 · ${hubStatus}`,
     report,
+    smokeProbe: buildSmokeProbeRecord(parsed),
     entries: [
       {
         url: tab.url,
-        status: hasQuotaSignal ? 'ok' : 'no_data',
-        message: hasQuotaSignal
-          ? parsed.signals.join(' · ')
-          : `未找到额度数字（请先在页面点开「模型选择器 → View Usage」或查看原文）`,
+        status: isStaleAntigravity ? 'stale' : hasQuotaSignal ? 'ok' : 'no_data',
+        message: isStaleAntigravity
+          ? `${parsed.usageFreshness.reason}`
+          : hasQuotaSignal
+            ? `${parsed.signals.join(' · ')}${parsed.usageProbe?.sawLoading ? ` · loading ${parsed.usageProbe.loadingDurationMs}ms` : ''}`
+            : `未找到额度数字（请先在页面点开「模型选择器 → View Usage」或查看原文）`,
         at: new Date().toISOString(),
       },
     ],

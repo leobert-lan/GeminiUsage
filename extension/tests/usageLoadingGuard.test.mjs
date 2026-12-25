@@ -538,3 +538,84 @@ test('regression: ignores Antigravity chat messages mentioning Weekly limit / 5h
   assert.equal(isolatedParsed.codingQuota.remainingPct, 65);
   assert.equal(isolatedParsed.usageFreshness.fresh, true);
 });
+
+test('regression: finds wide Settings -> Models modal with "Weekly Limit Remaining / Five Hour Limit Remaining" on non-/settings URL', async () => {
+  const guard = loadGuard();
+  const modelsPane = makeEl({
+    tagName: 'div',
+    rect: { top: 40, left: 260, width: 760, height: 680 },
+    children: [
+      makeEl({ tagName: 'div', text: 'Manage your model quota and credits.', rect: { top: 48, left: 280, width: 400, height: 22 } }),
+      makeEl({
+        tagName: 'div',
+        text: [
+          'Plan',
+          'Your plan: Google AI Pro',
+          'You can upgrade to a Google AI Ultra plan to receive higher rate limits.',
+          'Upgrade to AI Ultra',
+        ].join('\n'),
+        rect: { top: 80, left: 280, width: 700, height: 80 },
+      }),
+      makeEl({
+        tagName: 'div',
+        text: [
+          'Gemini Models',
+          'Weekly Limit Remaining',
+          'You have used some of your weekly limit, it will fully refresh in 2 days, 11 hours.',
+          '65%',
+          'Five Hour Limit Remaining',
+          'You have used some of your 5-hour limit, it will fully refresh in 13 minutes.',
+          '57%',
+          'Claude and GPT models',
+          'Weekly Limit Remaining',
+          '100%',
+          'Five Hour Limit Remaining',
+          '100%',
+        ].join('\n'),
+        rect: { top: 380, left: 280, width: 700, height: 280 },
+      }),
+    ],
+  });
+  const settingsModal = makeEl({
+    tagName: 'div',
+    attrs: { role: 'dialog' },
+    rect: { top: 20, left: 60, width: 980, height: 740 },
+    style: { position: 'fixed' },
+    children: [
+      makeEl({ tagName: 'nav', text: 'Settings\nGeneral\nModels\nBrowser', rect: { top: 40, left: 70, width: 180, height: 680 } }),
+      modelsPane,
+    ],
+  });
+
+  const { doc, win } = makeEnv([settingsModal]);
+  win.location = { href: 'https://antigravity.google.com/' };
+
+  const found = guard.findUsageContainer(doc, win);
+  assert.ok(found, 'expected Settings -> Models overlay container to be detected');
+
+  const clock = makeFakeClock();
+  const probe = await guard.waitForUsageSettled({
+    doc,
+    win,
+    now: clock.now,
+    sleep: clock.sleep,
+    initialObserveMs: 300,
+    loadingTimeoutMs: 3000,
+    settleAfterDoneMs: 200,
+    pollIntervalMs: 100,
+  });
+
+  const parsed = parseGooglePageSnapshot({
+    url: 'https://antigravity.google.com/',
+    title: 'Antigravity',
+    text: settingsModal.innerText,
+    usageText: probe.containerText,
+    usageProbe: probe,
+  });
+  assert.equal(parsed.usageFreshness.fresh, true);
+  assert.equal(parsed.tier, 'ai_pro');
+  assert.equal(parsed.codingQuota.weeklyRemainingPct, 65);
+  assert.equal(parsed.codingQuota.remainingPct, 57);
+  assert.equal(parsed.weeklyCooldownMinutes, 2 * 1440 + 11 * 60);
+  assert.equal(parsed.codingCooldownMinutes, 13);
+});

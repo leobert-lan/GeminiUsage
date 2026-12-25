@@ -37,11 +37,14 @@
 
 ((globalObj) => {
   const USAGE_ANCHOR_RE =
-    /\b(?:weekly\s+limit|5h\s+limit|5-hour|five\s+hour)\b|(?:周额度|周上限|周限额|5小时额度|5h\s*额度)/i;
-  // 严格按独立短行匹配额度标签，避免把聊天正文长句中提及的 "Weekly limit / 5h limit" 误认作真实额度面板。
+    /\b(?:weekly\s+limit(?:\s+remaining)?|5h\s+limit(?:\s+remaining)?|5-hour\s+limit(?:\s+remaining)?|five\s+hour\s+limit(?:\s+remaining)?|5-hour|five\s+hour)\b|(?:周额度|周上限|周限额|5小时额度|5h\s*额度)/i;
+  // 严格按独立短行匹配额度标签（同时兼容 View Usage 弹窗的 "Weekly limit / 5h limit"
+  // 与 Settings -> Models 面板的 "Weekly Limit Remaining / Five Hour Limit Remaining"），
+  // 避免把聊天正文长句中提及的词误认作真实额度面板。
   const USAGE_ANCHOR_LINE_RE =
-    /^(?:weekly\s+limit|5h\s+limit|5-hour\s+limit|five\s+hour\s+limit|周额度|周上限|周限额|5小时额度|5h\s*额度)(?:\s*[:：]?\s*\d{1,3}\s*%.*)?$/i;
-  const USAGE_TITLE_LINE_RE = /^(?:usage|用量|额度)$/i;
+    /^(?:weekly\s+limit(?:\s+(?:remaining|left))?|5h\s+limit(?:\s+(?:remaining|left))?|5-hour\s+limit(?:\s+(?:remaining|left))?|five\s+hour\s+limit(?:\s+(?:remaining|left))?|周额度|周上限|周限额|5小时额度|5h\s*额度)(?:\s*[:：]?\s*\d{1,3}\s*%.*)?$/i;
+  const USAGE_TITLE_LINE_RE =
+    /^(?:usage|models|用量|额度|模型|manage\s+your\s+model\s+quota\s+and\s+credits\.?)$/i;
   const QUOTA_VALUE_LINE_RE =
     /^(?:\d{1,3}\s*%(?:\s*(?:left|remaining|used|available))?|(?:剩余|可用|已用|已使用)\s*\d{1,3}\s*%|.*(?:quota\s+reached|limit\s+reached|额度已用完|达到上限).*)$/i;
   const QUOTA_VALUE_RE = /\d{1,3}\s*%|quota\s+reached|limit\s+reached|额度已用完|达到上限/i;
@@ -134,12 +137,13 @@
   }
 
   /**
-   * 精准定位包含「Usage 标题栏 + 额度项」的最小可见浮层容器。
+   * 精准定位包含「Usage 标题栏 / Settings -> Models + 额度项」的最小可见浮层容器。
    * 关键约束：
-   * 1. 仅接受独立短行命中的 "Usage" 与 "Weekly limit" / "5h limit"，绝不把讨论额度的聊天正文段落误认作弹窗。
-   * 2. 在非 /settings 页面强制要求容器位于浮层定位层（fixed/absolute/dialog/menu）且宽度 <= 560px，
-   *    彻底隔离 700px+ 宽的主对话区。
-   * 3. 若先命中内层额度列表 body，会向上检查最多 3 层父容器，把同属弹窗卡片的顶部 "Usage" 标题栏与右上角圆圈纳入。
+   * 1. 仅接受独立短行命中的额度标签（"Weekly limit" / "Weekly Limit Remaining" / "Five Hour Limit Remaining" 等），
+   *    绝不把讨论额度的聊天正文段落误认作弹窗。
+   * 2. 在非 /settings 页面强制要求容器位于浮层定位层（fixed/absolute/dialog/menu），
+   *    彻底隔离普通文档流的主对话区；同时允许 Settings -> Models 大号模态框（宽至 1150px）。
+   * 3. 若先命中内层额度列表 body，会向上检查最多 3 层父容器，把同属弹窗卡片的顶部标题栏与右上角圆圈纳入。
    */
   function findUsageContainer(doc, win) {
     const body = doc?.body;
@@ -152,14 +156,14 @@
       if (isSubtreeHidden(el, win)) return false;
       if (!defaultIsVisible(el, win)) return;
       const text = readElementText(el);
-      if (!text || text.length > 1400) return;
+      if (!text || text.length > 3200) return;
 
       const isViewUsageMenuItem = /^\s*(?:view\s+usage|查看用量|查看额度)\s*$/i.test(text);
       if (isViewUsageMenuItem) return;
 
       const rect = el.getBoundingClientRect();
-      const maxWidth = isSettingsPage ? 780 : 560;
-      if (rect.width < 140 || rect.width > maxWidth || rect.height < 60 || rect.height > 820) return;
+      const maxWidth = 1150;
+      if (rect.width < 140 || rect.width > maxWidth || rect.height < 60 || rect.height > 1050) return;
 
       const lines = splitTrimmedLines(text);
       const hasAnchorLine = lines.some((l) => l.length <= 48 && USAGE_ANCHOR_LINE_RE.test(l));
@@ -170,14 +174,22 @@
       if (!isSettingsPage && !overlay) return;
 
       // 无缓存首次打开时，浮层弹窗可能先只渲染独立标题行 "Usage" + 右上角转圈，尚无 Weekly/5h 行。
+      // 注意仅对窄小浮层（width <= 520）且标题为 Usage/用量/额度 时启用，避免误中大号 Settings 左侧导航栏的 "Models"。
+      const isUsageHeadingOnly = lines.some((l) => /^(?:usage|用量|额度)$/i.test(l));
       const hasTitleLoading =
-        hasTitleLine && lines.length <= 4 && text.length <= 120 && Boolean(detectLoadingInContainer(el, win));
-      if (!hasAnchorLine && !(hasTitleLine && hasPctLine) && !hasTitleLoading) return;
+        isUsageHeadingOnly &&
+        rect.width <= 520 &&
+        lines.length <= 4 &&
+        text.length <= 120 &&
+        Boolean(detectLoadingInContainer(el, win));
+      if (!hasAnchorLine && !(isUsageHeadingOnly && hasPctLine) && !hasTitleLoading) return;
 
       const role = String(el.getAttribute?.('role') || '').toLowerCase();
       const isOverlayRole = role === 'dialog' || role === 'menu' || role === 'tooltip' || role === 'region';
+      const hasMultipleAnchors = lines.filter((l) => l.length <= 48 && USAGE_ANCHOR_LINE_RE.test(l)).length >= 2;
       const score =
         (hasTitleLine && hasAnchorLine ? 1000 : 0) +
+        (hasMultipleAnchors ? 350 : 0) +
         (hasAnchorLine && hasPctLine ? 300 : 0) +
         (hasTitleLoading ? 250 : 0) +
         (overlay ? 150 : 0) +
@@ -194,7 +206,7 @@
 
     if (candidates.length === 0) return null;
 
-    // 优先选同时包含标题与额度锚点且面积最小的卡片，避免误选整页容器或漏掉标题栏的内层 body。
+    // 优先选同时包含标题与多条额度锚点且面积最小的卡片，避免误选整页容器或漏掉标题栏的内层 body。
     candidates.sort((a, b) => {
       if (a.score !== b.score) return b.score - a.score;
       return a.area - b.area;
@@ -203,16 +215,15 @@
     let chosen = candidates[0].el;
     if (!candidates[0].hasTitle) {
       let cur = chosen.parentElement;
-      const maxWidth = isSettingsPage ? 780 : 560;
       for (let depth = 0; depth < 3 && cur && cur !== body; depth += 1) {
         const pRect = cur.getBoundingClientRect?.();
         const pText = readElementText(cur);
         const pLines = splitTrimmedLines(pText);
         if (
           pRect &&
-          pRect.width <= maxWidth &&
-          pRect.height <= 820 &&
-          pText.length <= 1400 &&
+          pRect.width <= 1150 &&
+          pRect.height <= 1050 &&
+          pText.length <= 3200 &&
           pLines.some((l) => USAGE_TITLE_LINE_RE.test(l))
         ) {
           chosen = cur;
@@ -422,7 +433,7 @@
     const lines = readElementText(container)
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter((l) => l && (USAGE_ANCHOR_RE.test(l) || QUOTA_VALUE_RE.test(l) || /^resets?\b/i.test(l)));
+      .filter((l) => l && (USAGE_ANCHOR_RE.test(l) || QUOTA_VALUE_RE.test(l) || /^resets?\b|refresh\s+in\b/i.test(l)));
     return lines.join(' | ').slice(0, 240);
   }
 

@@ -220,3 +220,60 @@ test('parses Simplified Chinese Google One AI 点数 without false-matching desc
   assert.equal(withBal.videoCredits.monthlyTotal, 1000);
   assert.equal(withBal.resetDate, '2027-01-09');
 });
+
+test('parses Antigravity Settings -> Models panel with "Weekly/Five Hour Limit Remaining", comma timers, and "upgrade to a Google AI Ultra plan" upsell guard', () => {
+  const res = parseGooglePageSnapshot({
+    url: 'https://antigravity.google.com',
+    title: 'Antigravity',
+    accountHints: ['evan.lan0222@gmail.com'],
+    text: [
+      'Manage your model quota and credits.',
+      'Plan',
+      'Your plan: Google AI Pro',
+      'You can upgrade to a Google AI Ultra plan to receive higher rate limits.',
+      'Upgrade to AI Ultra',
+      'Model Credits',
+      'Enable AI credit overages',
+      'Orchestrator Settings',
+      'Orchestrator Model',
+      'Gemini Neon High',
+      'Executor Model',
+      'Gemini Helium High',
+      'Gemini Models',
+      'Weekly Limit Remaining',
+      'You have used some of your weekly limit, it will fully refresh in 2 days, 11 hours.',
+      '65%',
+      'Five Hour Limit Remaining',
+      'You have used some of your 5-hour limit, it will fully refresh in 13 minutes.',
+      '57%',
+      'Claude and GPT models',
+      'Weekly Limit Remaining',
+      '100%',
+      'Five Hour Limit Remaining',
+      '100%',
+    ].join('\n'),
+  });
+
+  assert.equal(res.pageKind, 'antigravity_web');
+  assert.equal(res.email, 'evan.lan0222@gmail.com');
+  // Must NOT be fooled by "You can upgrade to a Google AI Ultra plan"
+  assert.equal(res.tier, 'ai_pro');
+  // Must NOT invert 65% / 57% due to descriptive sentence "You have used some of your ..."
+  assert.equal(res.codingQuota.weeklyRemainingPct, 65);
+  assert.equal(res.codingQuota.remainingPct, 57);
+  assert.equal(res.weeklyCooldownMinutes, 2 * 1440 + 11 * 60);
+  assert.equal(res.codingCooldownMinutes, 13);
+  assert.equal(res.codingQuota.models.length, 2);
+  assert.deepEqual(res.codingQuota.models[0], {
+    name: 'Gemini Models',
+    remainingPct: 57,
+    weeklyRemainingPct: 65,
+    resetText: '13m',
+    weeklyResetText: '2d 11h',
+  });
+  assert.deepEqual(res.codingQuota.models[1], {
+    name: 'Claude and GPT models',
+    remainingPct: 100,
+    weeklyRemainingPct: 100,
+  });
+});

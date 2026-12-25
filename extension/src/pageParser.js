@@ -68,6 +68,8 @@ function isGroupHeader(line) {
 
 /**
  * 从单行或短文本片段中解析剩余百分比，自动处理 "X% used" / "已用 X%" 反算。
+ * 注意：严格要求 "used" 与百分比相邻构成用量表达，避免 Settings -> Models 的解释句
+ * "You have used some of your weekly limit, ... 65%" 把剩余 65% 误反算为 35%。
  */
 function extractRemainingPctFromSnippet(snippet) {
   if (!snippet || isStorageLine(snippet)) return null;
@@ -77,8 +79,11 @@ function extractRemainingPctFromSnippet(snippet) {
   if (!Number.isFinite(rawPct) || rawPct < 0 || rawPct > 100) return null;
 
   const isRemaining = /(?:remaining|left|available|剩余|可用|余量)/i.test(snippet);
-  const isUsed = /(?:used|consumed|spent|utilized|已用|已使用|已消耗|占用)/i.test(snippet);
-  if (isUsed && !isRemaining) {
+  const isUsedPct =
+    /\d{1,3}\s*%\s*(?:used|consumed|spent|utilized)\b/i.test(snippet) ||
+    /\b(?:used|consumed|spent|utilized)\s*[:：]?\s*\d{1,3}\s*%/i.test(snippet) ||
+    /(?:已用|已使用|已消耗|占用)[^\n%]{0,8}\d{1,3}\s*%|\d{1,3}\s*%\s*(?:已用|已使用|已消耗)/.test(snippet);
+  if (isUsedPct && !isRemaining) {
     return Math.max(0, Math.min(100, 100 - rawPct));
   }
   return rawPct;
@@ -90,9 +95,11 @@ function extractRemainingPctFromSnippet(snippet) {
 function parseResetInfo(snippet, now = new Date()) {
   if (!snippet) return null;
 
-  // 1. English relative: "Resets in 2d", "Resets in 3h 37m", "Resets in 4 days 18 hours", "available in 45m"
+  // 1. English relative:
+  //    "Resets in 2d", "Resets in 3h 37m", "Resets in 4 days 18 hours",
+  //    "it will fully refresh in 2 days, 11 hours.", "refresh in 13 minutes."
   const enRel = snippet.match(
-    /(?:resets?|available|refreshes?|try again)\s+in\s+(?:(\d+)\s*d(?:ays?)?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?)?)?)?/i
+    /(?:resets?|available|refresh(?:es)?|try again)\s+in\s+(?:(\d+)\s*d(?:ays?)?(?:\s*,\s*|\s+and\s+|\s*))?(?:(\d+)\s*h(?:ours?|rs?)?(?:\s*,\s*|\s+and\s+|\s*))?(?:(\d+)\s*m(?:in(?:utes?)?)?)?/i
   );
   if (enRel && (enRel[1] || enRel[2] || enRel[3])) {
     const d = Number(enRel[1] || 0);
@@ -127,7 +134,7 @@ function parseResetInfo(snippet, now = new Date()) {
   }
 
   // 3. Absolute clock time: "Resets at 3:45 PM", "Resets at 15:45", "今日 15:45 重置"
-  const enAbs = snippet.match(/(?:resets?|refreshes?|available)\s+(?:at\s+)?(\d{1,2}):(\d{2})\s*(am|pm)?/i);
+  const enAbs = snippet.match(/(?:resets?|refresh(?:es)?|available)\s+(?:at\s+)?(\d{1,2}):(\d{2})\s*(am|pm)?/i);
   const zhAbs = snippet.match(/(?:今日|今天|明日|明天)?\s*(\d{1,2}):(\d{2})\s*(?:重置|恢复|刷新)/);
   const absMatch = enAbs || zhAbs;
   if (absMatch) {
@@ -178,14 +185,19 @@ function extractDiagnosticExcerpt(text) {
 }
 
 /**
- * 去除套餐升级推销文案后再判断当前账号所属套餐，避免 "Upgrade to AI Ultra" 将 Pro 账号误判为 Ultra。
+ * 去除套餐升级推销文案后再判断当前账号所属套餐，避免 "Upgrade to AI Ultra" 或
+ * "You can upgrade to a Google AI Ultra plan to receive higher rate limits." 将 Pro 账号误判为 Ultra。
  */
 function stripUpsellPhrases(text) {
   return String(text || '')
-    .replace(/upgrade\s+to\s+(?:google\s+)?ai\s+(?:pro|ultra)/gi, '')
-    .replace(/higher\s+limits\s+on\s+(?:google\s+)?ai\s+(?:pro|ultra)/gi, '')
-    .replace(/(?:get|try|switch\s+to|unlock)\s+(?:google\s+)?ai\s+(?:pro|ultra)/gi, '')
+    .replace(/upgrade\s+to\s+(?:(?:a|an|the)\s+)?(?:google\s+)?ai\s+(?:pro|ultra)(?:\s+plan)?/gi, '')
+    .replace(/higher\s+limits\s+on\s+(?:(?:a|an|the)\s+)?(?:google\s+)?ai\s+(?:pro|ultra)(?:\s+plan)?/gi, '')
+    .replace(/(?:get|try|switch\s+to|unlock)\s+(?:(?:a|an|the)\s+)?(?:google\s+)?ai\s+(?:pro|ultra)(?:\s+plan)?/gi, '')
     .replace(/(?:升级(?:至|到|为)?|开通|订阅)\s*(?:google\s+)?ai\s+(?:pro|ultra)/gi, '');
+}
+
+function isQuotaDescriptionLine(line) {
+  return /^you\s+have\s+used\b/i.test(line) || /\bwill\s+fully\s+refresh\s+in\b/i.test(line);
 }
 
 function parseAntigravityQuotas(text, widgets, signals, now) {
@@ -229,14 +241,18 @@ function parseAntigravityQuotas(text, widgets, signals, now) {
       continue;
     }
 
+    if (isQuotaDescriptionLine(line)) continue;
+
     const weekly = isWeeklyAnchor(line);
     const fiveH = isFiveHourAnchor(line);
     if (weekly || fiveH) {
       // Collect current line plus up to 2 trailing lines belonging to this metric block.
+      // 说明句（如 "You have used some of your weekly limit, it will fully refresh in 2 days, 11 hours."）
+      // 属于当前指标块的附属描述与重置倒计时，不得视为下一个新指标锚点而提前截断。
       const windowLines = [line];
       for (let j = i + 1; j < Math.min(lines.length, i + 3); j += 1) {
         const next = lines[j];
-        if (isGroupHeader(next) || isWeeklyAnchor(next) || isFiveHourAnchor(next)) break;
+        if (!isQuotaDescriptionLine(next) && (isGroupHeader(next) || isWeeklyAnchor(next) || isFiveHourAnchor(next))) break;
         windowLines.push(next);
       }
 

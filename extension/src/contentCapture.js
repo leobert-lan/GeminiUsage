@@ -285,8 +285,8 @@
 
   const findModelSelector = () =>
     findClickableByText(
-      /^(?:Gemini\s+(?:Neon|Carbon|Helium|Hydrogen|Pro|Flash|Ultra|\d)|Claude\s+(?:Opus|Sonnet|Haiku)|Orchestrator|GPT[\w .-]*|Model\b)/i,
-      { preferBottom: true, preferMainArea: true, allowPointerDiv: true, maxTextLen: 50 }
+      /^[^a-zA-Z0-9\u4e00-\u9fa5]{0,4}(?:Gemini\s+(?:Neon|Carbon|Helium|Hydrogen|Pro|Flash|Ultra|\d|[A-Z][\w.-]{1,16})|Claude\s+(?:Opus|Sonnet|Haiku|\d|[A-Z][\w.-]{1,16})|Orchestrator|GPT[\w .-]*|Model\b)/i,
+      { preferBottom: true, preferMainArea: true, allowPointerDiv: true, maxTextLen: 56 }
     );
   const findSettingsBtn = () =>
     findClickableByText(/^(?:settings|设置)$/i, { preferBottom: true, allowPointerDiv: true, maxTextLen: 24 });
@@ -337,19 +337,28 @@
       }
     }
 
-    // Path 2 fallback: Open Settings -> Usage / Models panel if Path 1 didn't reveal usage
+    // Path 2 fallback: Open Settings -> Models / Usage panel if Path 1 didn't reveal usage
+    // （当账号无远程实例且未打开会话时，页面没有底部模型选择器，但左下角 Settings -> Models 始终展示完整双额度）
     if (!hasUsageSurfaceOpen()) {
+      if (openedPopovers) {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+        await sleep(150);
+      }
       const settingsBtn = findSettingsBtn();
       if (settingsBtn) {
         captureSteps.push('click_settings');
         fireClick(settingsBtn);
         openedPopovers = true;
-        await sleep(600);
-        const usageTab = findClickableByText(/^(?:usage|models(?:\s*&\s*usage)?|用量|模型|额度)$/i, { allowPointerDiv: true, maxTextLen: 32 });
-        if (usageTab) {
-          captureSteps.push('click_usage_tab');
-          fireClick(usageTab);
-          await waitUntil(() => hasUsageSurfaceOpen(), 2500);
+        const findUsageTab = () =>
+          findClickableByText(/^(?:models(?:\s*&\s*usage)?|usage|用量|模型|额度)$/i, { allowPointerDiv: true, maxTextLen: 32 });
+        const foundTab = await waitUntil(() => hasUsageSurfaceOpen() || Boolean(findUsageTab()), 2500);
+        if (foundTab && !hasUsageSurfaceOpen()) {
+          const usageTab = findUsageTab();
+          if (usageTab) {
+            captureSteps.push('click_usage_tab');
+            fireClick(usageTab);
+            await waitUntil(() => hasUsageSurfaceOpen(), 3000);
+          }
         }
       }
     }

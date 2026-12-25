@@ -86,13 +86,62 @@ func normalizeStoreData(d model.StoreData) model.StoreData {
 	if d.Settings.Sentinel.IntervalMinutes <= 0 {
 		d.Settings.Sentinel.IntervalMinutes = def.Sentinel.IntervalMinutes
 	}
-	if len(d.Settings.Sentinel.FeedURLs) == 0 {
-		d.Settings.Sentinel.FeedURLs = def.Sentinel.FeedURLs
+	if d.Settings.Sentinel.FeedURLs == nil {
+		d.Settings.Sentinel.FeedURLs = []string{}
+	}
+	if d.Settings.Notify.QQBot.TargetType == "" {
+		d.Settings.Notify.QQBot.TargetType = "c2c"
 	}
 	if d.Settings.Notify.OneBot.TargetType == "" {
 		d.Settings.Notify.OneBot.TargetType = "private"
 	}
 	return d
+}
+
+// isAutoNodeLabel matches auto-generated extension node IDs like "pc_y90vkt"
+// so they are never used as human-facing account names when an email is available.
+func isAutoNodeLabel(s string) bool {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "pc_") || len(s) < 6 || len(s) > 12 {
+		return false
+	}
+	for _, r := range s[3:] {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func deriveAccountLabel(explicitLabel, email, fallback string) string {
+	explicitLabel = strings.TrimSpace(explicitLabel)
+	if explicitLabel != "" && !isAutoNodeLabel(explicitLabel) {
+		return explicitLabel
+	}
+	if email != "" {
+		if at := strings.IndexByte(email, '@'); at > 0 {
+			return email[:at]
+		}
+		return email
+	}
+	fallback = strings.TrimSpace(fallback)
+	if fallback != "" {
+		return fallback
+	}
+	return "未命名账号"
+}
+
+func deriveCodingStatus(remPct, weekPct int) string {
+	if remPct < 0 && weekPct < 0 {
+		return "unknown"
+	}
+	if remPct == 0 || weekPct == 0 {
+		return "cooldown"
+	}
+	if (remPct >= 0 && remPct <= 30) || (weekPct >= 0 && weekPct <= 20) {
+		return "low"
+	}
+	return "ready"
 }
 
 func (s *Store) persistLocked() error {
@@ -164,32 +213,60 @@ func (s *Store) UpdateSettings(next model.Settings, now time.Time) error {
 	return s.persistLocked()
 }
 
+// BindQQBotTarget atomically binds the first-time QQ Bot owner OpenID.
+// Returns (false, nil) if a TargetOpenID is already configured so strangers cannot overwrite it.
+func (s *Store) BindQQBotTarget(targetType, openID string, now time.Time) (bool, error) {
+	openID = strings.TrimSpace(openID)
+	if openID == "" {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(s.data.Settings.Notify.QQBot.TargetOpenID) != "" {
+		return false, nil
+	}
+	if strings.EqualFold(strings.TrimSpace(targetType), "group") {
+		s.data.Settings.Notify.QQBot.TargetType = "group"
+	} else {
+		s.data.Settings.Notify.QQBot.TargetType = "c2c"
+	}
+	s.data.Settings.Notify.QQBot.TargetOpenID = openID
+	s.bumpLocked(now)
+	return true, s.persistLocked()
+}
+
 func (s *Store) UpsertAccount(acc model.Account, now time.Time) (model.Account, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	acc.Email = strings.TrimSpace(strings.ToLower(acc.Email))
-	acc.Label = strings.TrimSpace(acc.Label)
-	if acc.Label == "" {
-		if acc.Email != "" {
-			acc.Label = strings.Split(acc.Email, "@")[0]
-		} else {
-			acc.Label = fmt.Sprintf("账号 %d", len(s.data.Accounts)+1)
-		}
-	}
+	acc.Label = deriveAccountLabel(acc.Label, acc.Email, fmt.Sprintf("账号 %d", len(s.data.Accounts)+1))
 	preset := model.GetTierPreset(acc.Tier)
 	acc.Tier = preset.ID
-	if acc.BillingResetDay < 1 || acc.BillingResetDay > 31 {
-		acc.BillingResetDay = 1
+	if acc.BillingResetDay < 0 || acc.BillingResetDay > 31 {
+		acc.BillingResetDay = 0
 	}
 	if acc.Coding.WindowHours <= 0 {
 		acc.Coding.WindowHours = preset.DefaultCodingWindowHours
 	}
-	if acc.Coding.Status == "" {
-		acc.Coding.Status = "ready"
+	acc.Coding.RemainingPct = clampInt(acc.Coding.RemainingPct, -1, 100)
+	acc.Coding.WeeklyRemainingPct = clampInt(acc.Coding.WeeklyRemainingPct, -1, 100)
+	if acc.Coding.Status == "" || acc.Coding.Status == "ready" || acc.Coding.Status == "low" || acc.Coding.Status == "cooldown" || acc.Coding.Status == "unknown" {
+		if acc.Coding.RemainingPct < 0 && acc.Coding.WeeklyRemainingPct < 0 {
+			acc.Coding.Status = "unknown"
+		} else if acc.Coding.Status == "" {
+			acc.Coding.Status = deriveCodingStatus(acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct)
+		} else if acc.Coding.RemainingPct == 0 || acc.Coding.WeeklyRemainingPct == 0 {
+			acc.Coding.Status = "cooldown"
+		}
+	} else {
+		acc.Coding.Status = deriveCodingStatus(acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct)
 	}
-	if acc.Coding.WeeklyRemainingPct == 0 && acc.Coding.Source == "" {
-		acc.Coding.WeeklyRemainingPct = -1
+	if acc.Video.Remaining < -1 {
+		acc.Video.Remaining = -1
+	}
+	if acc.Video.MonthlyTotal < 0 {
+		acc.Video.MonthlyTotal = 0
 	}
 
 	idx := -1
@@ -272,16 +349,27 @@ func (s *Store) QuickAccountAction(id, action string, now time.Time) (*model.Acc
 			if cost <= 0 {
 				cost = 10
 			}
-			acc.Video.Remaining = maxInt(0, acc.Video.Remaining-cost)
+			if acc.Video.Remaining < 0 {
+				acc.Video.Remaining = 0
+			} else {
+				acc.Video.Remaining = maxInt(0, acc.Video.Remaining-cost)
+			}
 			acc.Video.LastSyncedAt = nowStr
 		case "spend_quality":
 			cost := s.data.Settings.VeoQualityCost
 			if cost <= 0 {
 				cost = 50
 			}
-			acc.Video.Remaining = maxInt(0, acc.Video.Remaining-cost)
+			if acc.Video.Remaining < 0 {
+				acc.Video.Remaining = 0
+			} else {
+				acc.Video.Remaining = maxInt(0, acc.Video.Remaining-cost)
+			}
 			acc.Video.LastSyncedAt = nowStr
 		case "reset_video":
+			if acc.Video.MonthlyTotal <= 0 {
+				acc.Video.MonthlyTotal = model.GetTierPreset(acc.Tier).MonthlyVideoCredits
+			}
 			acc.Video.Remaining = acc.Video.MonthlyTotal
 			acc.Video.LastSyncedAt = nowStr
 		default:
@@ -357,18 +445,12 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 			tier = "ai_pro"
 		}
 		preset := model.GetTierPreset(tier)
-		label := strings.TrimSpace(req.Account.Label)
-		if label == "" {
-			if email != "" {
-				label = strings.Split(email, "@")[0]
-			} else {
-				label = node.Label
-			}
-		}
+		label := deriveAccountLabel(req.Account.Label, email, node.Label)
 		billingDay := req.Account.BillingResetDay
 		if billingDay < 1 || billingDay > 31 {
-			billingDay = 1
+			billingDay = 0
 		}
+		// Never fabricate 100% coding or 1000 video credits before real data is captured.
 		acc = model.Account{
 			ID:              fmt.Sprintf("acc_%d", now.UnixMilli()),
 			Label:           label,
@@ -376,14 +458,14 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 			Tier:            preset.ID,
 			BillingResetDay: billingDay,
 			Coding: model.CodingQuota{
-				Status:             "ready",
-				RemainingPct:       100,
+				Status:             "unknown",
+				RemainingPct:       -1,
 				WeeklyRemainingPct: -1,
 				WindowHours:        preset.DefaultCodingWindowHours,
 			},
 			Video: model.VideoQuota{
-				Remaining:    preset.MonthlyVideoCredits,
-				MonthlyTotal: preset.MonthlyVideoCredits,
+				Remaining:    -1,
+				MonthlyTotal: 0,
 			},
 		}
 	} else {
@@ -391,8 +473,8 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 		if req.Account.Tier != "" {
 			acc.Tier = model.GetTierPreset(req.Account.Tier).ID
 		}
-		if req.Account.Label != "" && acc.Label == "" {
-			acc.Label = req.Account.Label
+		if acc.Label == "" || isAutoNodeLabel(acc.Label) {
+			acc.Label = deriveAccountLabel(req.Account.Label, email, acc.Label)
 		}
 		if req.Account.BillingResetDay >= 1 && req.Account.BillingResetDay <= 31 {
 			acc.BillingResetDay = req.Account.BillingResetDay
@@ -414,33 +496,40 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 			acc.Coding.WindowHours = req.Coding.WindowHours
 		}
 		if req.Coding.RemainingPct != nil {
-			rem := clampInt(*req.Coding.RemainingPct, 0, 100)
+			rem := clampInt(*req.Coding.RemainingPct, -1, 100)
 			acc.Coding.RemainingPct = rem
-			if req.Coding.Status == "" {
-				switch {
-				case rem <= 0:
-					acc.Coding.Status = "cooldown"
-				case rem <= 35:
-					acc.Coding.Status = "low"
-				default:
-					acc.Coding.Status = "ready"
-				}
-			}
-		}
-		if req.Coding.Status != "" {
-			acc.Coding.Status = req.Coding.Status
 		}
 		if req.Coding.WeeklyRemainingPct != nil {
 			acc.Coding.WeeklyRemainingPct = clampInt(*req.Coding.WeeklyRemainingPct, -1, 100)
 		}
+
+		// Update 5h reset timestamp; clear stale timer when quota recovers without a new timer.
 		if req.Coding.CooldownMinutes != nil && *req.Coding.CooldownMinutes > 0 {
 			acc.Coding.ResetAt = now.Add(time.Duration(*req.Coding.CooldownMinutes) * time.Minute).UTC().Format(time.RFC3339)
-			if acc.Coding.RemainingPct == 0 {
-				acc.Coding.Status = "cooldown"
-			}
 		} else if req.Coding.ResetAt != "" {
 			acc.Coding.ResetAt = req.Coding.ResetAt
+		} else if req.Coding.RemainingPct != nil && *req.Coding.RemainingPct >= 100 {
+			acc.Coding.ResetAt = ""
 		}
+
+		// Update weekly reset timestamp; clear stale timer when weekly pool is full without a new timer.
+		if req.Coding.WeeklyCooldownMinutes != nil && *req.Coding.WeeklyCooldownMinutes > 0 {
+			acc.Coding.WeeklyResetAt = now.Add(time.Duration(*req.Coding.WeeklyCooldownMinutes) * time.Minute).UTC().Format(time.RFC3339)
+		} else if req.Coding.WeeklyResetAt != "" {
+			acc.Coding.WeeklyResetAt = req.Coding.WeeklyResetAt
+		} else if req.Coding.WeeklyRemainingPct != nil && *req.Coding.WeeklyRemainingPct >= 100 {
+			acc.Coding.WeeklyResetAt = ""
+		}
+
+		if req.Coding.Status != "" {
+			acc.Coding.Status = req.Coding.Status
+		} else {
+			acc.Coding.Status = deriveCodingStatus(acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct)
+		}
+		if acc.Coding.WeeklyRemainingPct == 0 || acc.Coding.RemainingPct == 0 {
+			acc.Coding.Status = "cooldown"
+		}
+
 		if len(req.Coding.Models) > 0 {
 			acc.Coding.Models = req.Coding.Models
 		}
@@ -450,13 +539,19 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 		acc.Coding.LastSyncedAt = nowStr
 	}
 
-	// 4. Merge video quota
+	// 4. Merge video / AI credits quota
 	if req.Video != nil {
 		if req.Video.MonthlyTotal != nil && *req.Video.MonthlyTotal >= 0 {
 			acc.Video.MonthlyTotal = *req.Video.MonthlyTotal
 		}
 		if req.Video.Remaining != nil && *req.Video.Remaining >= 0 {
 			acc.Video.Remaining = *req.Video.Remaining
+			if acc.Video.MonthlyTotal <= 0 {
+				preset := model.GetTierPreset(acc.Tier)
+				if preset.MonthlyVideoCredits >= acc.Video.Remaining {
+					acc.Video.MonthlyTotal = preset.MonthlyVideoCredits
+				}
+			}
 			acc.Video.LastSyncedAt = nowStr
 		}
 		if req.Video.ResetDate != "" {
@@ -550,6 +645,11 @@ func (s *Store) PollCommand(nodeID, label, collectorType, email string, now time
 			continue
 		}
 		if _, done := cmd.AckedBy[nodeID]; done {
+			// Commands are ordered newest-first; once a newer refresh_now is already acked,
+			// older unexpired refresh_now commands are superseded and must not replay.
+			if cmd.Action == "refresh_now" {
+				break
+			}
 			continue
 		}
 		node.PendingCommandID = cmd.ID
@@ -570,13 +670,35 @@ func (s *Store) AckCommand(commandID, nodeID, status, message string, now time.T
 }
 
 func (s *Store) ackCommandLocked(commandID, nodeID, status, message string) {
+	ackedIdx := -1
+	ackedAction := ""
 	for i := range s.data.Commands {
 		if s.data.Commands[i].ID == commandID {
 			if s.data.Commands[i].AckedBy == nil {
 				s.data.Commands[i].AckedBy = map[string]string{}
 			}
 			s.data.Commands[i].AckedBy[nodeID] = status
+			ackedIdx = i
+			ackedAction = s.data.Commands[i].Action
 			break
+		}
+	}
+	// Mark all older refresh_now commands as superseded for this node so they never replay.
+	if ackedIdx >= 0 && ackedAction == "refresh_now" {
+		for j := ackedIdx + 1; j < len(s.data.Commands); j++ {
+			older := &s.data.Commands[j]
+			if older.Action != "refresh_now" {
+				continue
+			}
+			if older.TargetNodeID != "all" && older.TargetNodeID != nodeID {
+				continue
+			}
+			if older.AckedBy == nil {
+				older.AckedBy = map[string]string{}
+			}
+			if _, exists := older.AckedBy[nodeID]; !exists {
+				older.AckedBy[nodeID] = "superseded"
+			}
 		}
 	}
 	if node, ok := s.data.Nodes[nodeID]; ok {

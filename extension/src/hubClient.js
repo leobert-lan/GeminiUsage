@@ -24,10 +24,13 @@ export const DEFAULT_HUB_CONFIG = Object.freeze({
   accountEmail: '',
   accountLabel: '',
   tier: 'ai_pro',
-  intervalHours: 6, // 默认每 6 小时查一次（约每天 4 次）
+  intervalHours: 6, // 默认每 6 小时查一次，仅在活跃时段内自动执行
+  activeStartHour: 8, // 早上 08:00 开始
+  activeEndHour: 22,  // 晚上 22:00 停止（夜间不自动拉取）
   targetUrls: [
     'https://antigravity.google.com',
-    'https://flow.google',
+    'https://one.google.com/ai/activity',
+    'https://labs.google/fx/tools/flow',
   ],
 });
 
@@ -42,6 +45,8 @@ export function normalizeHubConfig(raw) {
     ? src.targetUrls.map((u) => String(u || '').trim()).filter((u) => /^https?:\/\//i.test(u))
     : [...DEFAULT_HUB_CONFIG.targetUrls];
   const hours = Number(src.intervalHours);
+  const startH = Number(src.activeStartHour);
+  const endH = Number(src.activeEndHour);
   return {
     enabled: Boolean(src.enabled),
     hubUrl: String(src.hubUrl || '').trim().replace(/\/+$/, ''),
@@ -52,8 +57,53 @@ export function normalizeHubConfig(raw) {
     accountLabel: String(src.accountLabel || '').trim(),
     tier: ['ai_pro', 'ai_ultra', 'free'].includes(src.tier) ? src.tier : 'ai_pro',
     intervalHours: Number.isFinite(hours) && hours >= 1 && hours <= 24 ? hours : 6,
+    activeStartHour: Number.isInteger(startH) && startH >= 0 && startH <= 23 ? startH : 8,
+    activeEndHour: Number.isInteger(endH) && endH >= 1 && endH <= 24 ? endH : 22,
     targetUrls: urls.length > 0 ? urls : [...DEFAULT_HUB_CONFIG.targetUrls],
   };
+}
+
+/**
+ * 判断指定本地时刻是否处于自动采集活跃时段 [activeStartHour, activeEndHour) 内。
+ * 约定：start == end 视为全天允许；start < end（如 8..22）表示 08:00:00 至 21:59:59。
+ */
+export function isWithinActiveWindow(cfg, now = new Date()) {
+  const start = Number.isInteger(cfg?.activeStartHour) ? cfg.activeStartHour : 8;
+  const end = Number.isInteger(cfg?.activeEndHour) ? cfg.activeEndHour : 22;
+  if (start === end) return true;
+  const h = now.getHours();
+  if (start < end) return h >= start && h < end;
+  return h >= start || h < end;
+}
+
+/**
+ * 计算下一次自动采集时刻：
+ * - 若当前处于夜间静默时段，直接对齐到下一个 activeStartHour:00（如次日 08:00）；
+ * - 若当前处于活跃时段，按 now + intervalHours 推算；若落入静默时段，则顺延至下一个 activeStartHour:00。
+ */
+export function computeNextScheduledRun(cfg, now = new Date()) {
+  const intervalMs = Math.max(1, Number(cfg?.intervalHours) || 6) * 3600 * 1000;
+  const start = Number.isInteger(cfg?.activeStartHour) ? cfg.activeStartHour : 8;
+  const end = Number.isInteger(cfg?.activeEndHour) ? cfg.activeEndHour : 22;
+
+  const nextStartAfter = (ref) => {
+    const t = new Date(ref.getTime());
+    t.setHours(start, 0, 0, 0);
+    if (t.getTime() <= ref.getTime()) {
+      t.setDate(t.getDate() + 1);
+    }
+    return t;
+  };
+
+  if (!isWithinActiveWindow({ activeStartHour: start, activeEndHour: end }, now)) {
+    return nextStartAfter(now);
+  }
+
+  const candidate = new Date(now.getTime() + intervalMs);
+  if (isWithinActiveWindow({ activeStartHour: start, activeEndHour: end }, candidate)) {
+    return candidate;
+  }
+  return nextStartAfter(candidate);
 }
 
 export async function loadHubConfig() {

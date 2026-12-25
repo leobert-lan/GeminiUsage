@@ -40,6 +40,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Outbound official QQ Bot API v2 WebSocket gateway supervisor (hot-reloads on settings save)
+	go srv.StartQQBot(ctx)
+
 	// Background quota-reset public RSS sentinel loop
 	go func() {
 		// Initial check 5 seconds after boot

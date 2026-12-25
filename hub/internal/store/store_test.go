@@ -1,0 +1,137 @@
+package store
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+
+	"gemini-usage-hub/internal/model"
+)
+
+func TestApplyReport_NeverFabricatesQuotasAndDerivesCleanLabel(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	// 1. Report with no parsed coding/video signals and auto node label pc_y90vkt
+	acc, isNew, err := st.ApplyReport(model.ReportRequest{
+		NodeID:    "pc_gl7ru8",
+		NodeLabel: "pc_y90vkt",
+		Account: model.ReportAccountInput{
+			Email: "alice.dev@gmail.com",
+			Label: "pc_y90vkt",
+			Tier:  "ai_pro",
+		},
+	}, now)
+	if err != nil || !isNew {
+		t.Fatalf("apply empty report: isNew=%v err=%v", isNew, err)
+	}
+	if acc.Label != "alice.dev" {
+		t.Fatalf("expected clean email prefix label, got %q", acc.Label)
+	}
+	if acc.Coding.Status != "unknown" || acc.Coding.RemainingPct != -1 || acc.Coding.WeeklyRemainingPct != -1 {
+		t.Fatalf("expected unknown coding quota, got %+v", acc.Coding)
+	}
+	if acc.Video.Remaining != -1 {
+		t.Fatalf("expected unknown video credits (-1), got %+v", acc.Video)
+	}
+
+	// 2. Subsequent report with real 5h + weekly quota + timers
+	r5h := 86
+	rWeek := 96
+	cd5h := 217
+	cdWeek := 2880
+	acc2, _, err := st.ApplyReport(model.ReportRequest{
+		NodeID: "pc_gl7ru8",
+		Account: model.ReportAccountInput{
+			Email: "alice.dev@gmail.com",
+			Tier:  "ai_pro",
+		},
+		Coding: &model.ReportCodingInput{
+			RemainingPct:          &r5h,
+			WeeklyRemainingPct:    &rWeek,
+			CooldownMinutes:       &cd5h,
+			WeeklyCooldownMinutes: &cdWeek,
+			Source:                "antigravity_web",
+		},
+	}, now)
+	if err != nil {
+		t.Fatalf("apply real report: %v", err)
+	}
+	if acc2.Coding.Status != "ready" || acc2.Coding.RemainingPct != 86 || acc2.Coding.WeeklyRemainingPct != 96 {
+		t.Fatalf("unexpected coding quota: %+v", acc2.Coding)
+	}
+	if acc2.Coding.ResetAt == "" || acc2.Coding.WeeklyResetAt == "" {
+		t.Fatalf("expected both ResetAt and WeeklyResetAt to be set: %+v", acc2.Coding)
+	}
+
+	// 3. Recovery to 100% without cooldown clears stale ResetAt
+	full := 100
+	acc3, _, err := st.ApplyReport(model.ReportRequest{
+		NodeID:  "pc_gl7ru8",
+		Account: model.ReportAccountInput{Email: "alice.dev@gmail.com"},
+		Coding:  &model.ReportCodingInput{RemainingPct: &full, WeeklyRemainingPct: &full},
+	}, now.Add(4*time.Hour))
+	if err != nil {
+		t.Fatalf("apply recovery report: %v", err)
+	}
+	if acc3.Coding.ResetAt != "" || acc3.Coding.WeeklyResetAt != "" {
+		t.Fatalf("expected stale reset timers cleared on 100%% recovery, got resetAt=%q weeklyResetAt=%q", acc3.Coding.ResetAt, acc3.Coding.WeeklyResetAt)
+	}
+}
+
+func TestUpsertAccount_PreservesExplicitZeroWeeklyQuota(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	saved, err := st.UpsertAccount(model.Account{
+		Label: "主号",
+		Email: "main@gmail.com",
+		Tier:  "ai_pro",
+		Coding: model.CodingQuota{
+			RemainingPct:       60,
+			WeeklyRemainingPct: 0,
+		},
+		Video: model.VideoQuota{Remaining: -1},
+	}, now)
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if saved.Coding.WeeklyRemainingPct != 0 {
+		t.Fatalf("expected explicit 0 weekly quota preserved, got %d", saved.Coding.WeeklyRemainingPct)
+	}
+	if saved.Coding.Status != "cooldown" {
+		t.Fatalf("expected cooldown status when weekly quota is 0, got %q", saved.Coding.Status)
+	}
+}
+
+func TestPollCommand_NewerRefreshAckSupersedesOlderStaleCommands(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t0 := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+
+	oldCmd, _ := st.EnqueueCommand("all", "refresh_now", "web_ui", t0)
+	newCmd, _ := st.EnqueueCommand("all", "refresh_now", "qq_bot", t0.Add(2*time.Minute))
+
+	// First poll should return the newest command.
+	got1 := st.PollCommand("pc_1", "work", "chrome_extension", "", t0.Add(3*time.Minute))
+	if got1 == nil || got1.ID != newCmd.ID {
+		t.Fatalf("expected newest cmd %s, got %+v", newCmd.ID, got1)
+	}
+
+	// Acking the newest command must supersede oldCmd so the next poll does not replay it.
+	if err := st.AckCommand(newCmd.ID, "pc_1", "done", "ok", t0.Add(3*time.Minute+10*time.Second)); err != nil {
+		t.Fatalf("ack: %v", err)
+	}
+	got2 := st.PollCommand("pc_1", "work", "chrome_extension", "", t0.Add(4*time.Minute))
+	if got2 != nil {
+		t.Fatalf("expected nil after newer refresh ack (old %s must be superseded), got %+v", oldCmd.ID, got2)
+	}
+}

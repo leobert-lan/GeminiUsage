@@ -3,105 +3,126 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>AI 额度采集节点</title>
+  <title>GeminiUsage 采集节点</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <header class="head">
     <div class="brand">
       <span id="statusDot" class="dot"></span>
-      <h1>AI 额度采集节点</h1>
+      <h1>GeminiUsage</h1>
     </div>
-    <button id="btnOpenHub" class="btn xs hidden">打开总端 ↗</button>
+    <div class="head-right">
+      <button id="btnOpenHub" class="btn xs hidden" type="button">打开总端 ↗</button>
+    </div>
   </header>
 
   <nav class="tabs">
-    <button class="tab active" data-tab="status">状态与采集</button>
-    <button class="tab" data-tab="config">Jetson 接入配置</button>
+    <button class="tab active" data-tab="status" type="button">采集</button>
+    <button class="tab" data-tab="config" type="button">配置</button>
   </nav>
 
-  <!-- 页签 1：状态与一键采集 -->
+  <!-- 页签 1：极简采集与快照 -->
   <section id="paneStatus" class="pane">
-    <div id="nodeBanner" class="card muted xs">加载中...</div>
+    <div id="nodeBanner" class="banner muted xs">加载中...</div>
 
     <div class="actions">
-      <button id="btnSweep" class="btn primary">🔄 后台采集并上报</button>
-      <button id="btnActive" class="btn">⚡ 采集当前页</button>
+      <button id="btnActive" class="btn primary" type="button">采集当前页</button>
+      <button id="btnSweep" class="btn" type="button">后台全量采集</button>
     </div>
 
     <div class="card">
       <div class="row between">
-        <strong>最近一次采集快照</strong>
+        <span class="card-title">最近快照</span>
         <span id="lastAt" class="muted xs">从未</span>
       </div>
-      <div id="lastSummary" class="muted xs" style="margin-top:4px;">尚无采集记录</div>
-      <div id="lastMetrics" class="metrics hidden"></div>
-      <ul id="lastEntries" class="log-list"></ul>
-      <details id="excerptBox" class="hidden" style="margin-top:8px;">
-        <summary class="muted xs">查看原文诊断片段（用于微调解析规则）</summary>
+
+      <div id="lastMetrics" class="metrics">
+        <div class="metric"><span class="m-lbl">5H 额度</span><strong id="m5h">—</strong></div>
+        <div class="metric"><span class="m-lbl">周总额度</span><strong id="mWeek">—</strong></div>
+        <div class="metric"><span class="m-lbl">AI 积分</span><strong id="mVid">—</strong></div>
+      </div>
+
+      <div id="lastModels" class="models hidden"></div>
+      <div id="lastSummary" class="summary muted xs">点击「采集当前页」或「后台全量采集」</div>
+      <ul id="lastEntries" class="log-list hidden"></ul>
+
+      <details id="excerptBox" class="diag hidden">
+        <summary>查看页面原文片段</summary>
         <pre id="excerptText" class="excerpt"></pre>
-        <button id="btnCopyExcerpt" class="btn xs" style="margin-top:4px;">复制片段</button>
+        <button id="btnCopyExcerpt" class="btn xs" type="button" style="margin-top:6px;">复制原文</button>
       </details>
     </div>
 
-    <div class="quick-links xs muted">
-      直达：
-      <a href="https://antigravity.google.com" target="_blank" rel="noreferrer">Antigravity 网页端</a> ·
-      <a href="https://flow.google" target="_blank" rel="noreferrer">Google Flow</a>
+    <div class="quick-links xs">
+      <a href="https://antigravity.google.com" target="_blank" rel="noreferrer">Antigravity</a>
+      <span>·</span>
+      <a href="https://one.google.com/ai/activity" target="_blank" rel="noreferrer">AI Credits</a>
+      <span>·</span>
+      <a href="https://labs.google/fx/tools/flow" target="_blank" rel="noreferrer">Flow</a>
     </div>
   </section>
 
-  <!-- 页签 2：Jetson Hub 接入配置 -->
+  <!-- 页签 2：总端接入配置 -->
   <section id="paneConfig" class="pane hidden">
     <form id="cfgForm" class="form">
       <div class="grid2">
         <label>接入开关
           <select id="cEnabled">
             <option value="false">关闭</option>
-            <option value="true">开启（定时 + 远程触发）</option>
+            <option value="true">开启（定时 + 远程）</option>
           </select>
         </label>
-        <label>自动查账周期
+        <label>自动采集周期
           <select id="cHours">
-            <option value="4">每 4 小时（6次/天）</option>
-            <option value="6">每 6 小时（4次/天）</option>
-            <option value="8">每 8 小时（3次/天）</option>
+            <option value="4">每 4 小时</option>
+            <option value="6">每 6 小时</option>
+            <option value="8">每 8 小时</option>
           </select>
         </label>
       </div>
 
-      <label>Jetson Hub 地址（Tailscale IP / MagicDNS）
-        <input id="cHubUrl" type="url" placeholder="http://100.64.12.34:8787" />
+      <div class="grid2">
+        <label>自动采集开始（时）
+          <input id="cStartHour" type="number" min="0" max="23" value="8" />
+        </label>
+        <label>自动采集结束（时）
+          <input id="cEndHour" type="number" min="1" max="24" value="22" />
+        </label>
+      </div>
+
+      <label>总端地址（本机或 Jetson Tailscale）
+        <input id="cHubUrl" type="url" placeholder="http://127.0.0.1:8787" />
       </label>
 
       <div class="grid2">
         <label>访问密钥 X-Hub-Token
-          <input id="cToken" type="password" placeholder="未设可留空" />
+          <input id="cToken" type="password" placeholder="未设留空" />
         </label>
-        <label>订阅套餐
+        <label>默认套餐
           <select id="cTier">
-            <option value="ai_pro">Google AI Pro</option>
-            <option value="ai_ultra">Google AI Ultra</option>
+            <option value="ai_pro">AI Pro</option>
+            <option value="ai_ultra">AI Ultra</option>
             <option value="free">Free</option>
           </select>
         </label>
       </div>
 
       <div class="grid2">
-        <label>本节点名称（手机展示）
-          <input id="cNodeLabel" type="text" placeholder="办公电脑 · 主号" />
+        <label>本节点名称
+          <input id="cNodeLabel" type="text" placeholder="如：办公电脑" />
         </label>
-        <label>账号别名
-          <input id="cAccLabel" type="text" placeholder="主号 · 开发主力" />
+        <label>账号别名（多号可留空）
+          <input id="cAccLabel" type="text" placeholder="留空自动取邮箱前缀" />
         </label>
       </div>
 
-      <label>本 Profile 对应的 Google 邮箱
-        <input id="cEmail" type="email" placeholder="alice@gmail.com" />
+      <label>固定邮箱（切换多账号建议留空自动识别）
+        <input id="cEmail" type="email" placeholder="留空自动读取当前登录账号" />
       </label>
 
-      <label>采集页面（每行一个）
-        <textarea id="cUrls" rows="2"></textarea>
+      <label>后台采集页面（每行一个）
+        <textarea id="cUrls" rows="3"></textarea>
       </label>
 
       <div class="actions">

@@ -9,12 +9,13 @@ GeminiUsage/
 ├── hub/                        # Go 智能总端（零外部依赖，可交叉编译 Linux ARM64 部署到 Jetson）
 │   ├── main.go                 # 入口与定时哨兵循环
 │   ├── internal/
-│   │   ├── model/              # 统一上报与远程指令协议契约
+│   │   ├── model/              # 统一上报、设置与远程指令协议契约
 │   │   ├── advisor/            # 数学调度引擎（5h短窗 + 周池余量 + 视频月清零紧迫度）
 │   │   ├── store/              # 并发安全原子落盘 JSON 存储与指令队列
 │   │   ├── sentinel/           # 全员重置舆情监控（公开 RSS/Atom + 节假日预警）
-│   │   ├── notify/             # Bark / ntfy / QQ OneBot v11 / Webhook 推送网关
-│   │   └── server/             # gzip + ETag/304 HTTP 服务 + go:embed 8KB 手机优先网页
+│   │   ├── qqbot/              # 零依赖 QQ 官方机器人 API v2（OAuth2 + 纯标准库 WSS 网关）
+│   │   ├── notify/             # Bark / ntfy / QQ 官方机器人 / Webhook 推送网关
+│   │   └── server/             # gzip + ETag/304 HTTP 服务 + QQ 双向指令 + go:embed 极简网页
 │   └── scripts/
 │       ├── build-jetson.ps1    # 交叉编译 linux/arm64 (Jetson) & windows/amd64
 │       └── gemini-usage-hub.service
@@ -32,19 +33,19 @@ GeminiUsage/
     └── tests/                  # 解析器单元测试
 ```
 
-## 系统架构（架构 B，预留平滑迁移至架构 A）
+## 系统架构（架构 B，单二进制零依赖）
 
 ```text
-[手机浏览器 / Bark / ntfy / QQ OneBot 机器人]
-                  │  Tailscale (静态资源 8KB gzip + ETag 304 强缓存)
-                  ▼
-     [Jetson Orin Nano · Go 总端 (hub/)]
-     ├── 资产聚合快照 + 数学调度模型
-     ├── 全员重置舆情哨兵（公开 RSS + 节假日预警）
-     └── 远程指令队列（手机一键触发电脑查余额）
-                  ▲  POST /api/report  &  GET /api/commands/poll
-     ┌────────────┴────────────┐
-[办公电脑 Chrome Profiles]  [家用电脑 Chrome Profiles / 未来架构 A 采集端]
+[手机 QQ（私聊指令）] ◀── 官方 WSS + API v2 ──▶ [腾讯 QQ 开放平台]
+                                                      ▲  │ (Jetson 主动外连，免公网 IP / 免 NapCat)
+[手机浏览器] ── Tailscale (ETag 304) ─────────────────┼──▼
+                                     [Jetson Orin Nano · Go 总端 (hub/)]
+                                     ├── 资产聚合快照 + 数学调度模型
+                                     ├── 官方 QQBot 双向指令（绑定 / 额度 / 刷新）
+                                     └── 远程指令队列（一键触发电脑查余额）
+                                                      ▲  POST /api/report & GET /api/commands/poll
+                                         ┌────────────┴────────────┐
+                                  [办公电脑 Chrome Profiles]  [家用电脑 Chrome Profiles]
 ```
 
 ## 一、构建与部署 Jetson 总端
@@ -63,7 +64,7 @@ GeminiUsage/
      -token 你的访问密钥
    ```
    开机自启可直接参考 `hub/scripts/gemini-usage-hub.service`。
-3. 手机连接 Tailscale 后访问 `http://<Jetson-Tailscale-IP>:8787`，在右上角 **设置** 可配置 Bark / ntfy / QQ OneBot v11 推送与舆情 RSS。
+3. 手机连接 Tailscale 后访问 `http://<Jetson-Tailscale-IP>:8787`，在右上角 **设置** 可配置官方 QQ 机器人（填入 `AppID`/`AppSecret` 后私聊机器人发 `绑定` 即可使用 `额度`/`刷新` 指令）以及 Bark / ntfy 推送。
 
 ## 二、安装 Chrome / Edge 采集节点扩展
 

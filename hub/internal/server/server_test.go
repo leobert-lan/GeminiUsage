@@ -2,14 +2,19 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"gemini-usage-hub/internal/model"
+	"gemini-usage-hub/internal/notify"
+	"gemini-usage-hub/internal/qqbot"
 	"gemini-usage-hub/internal/store"
 )
 
@@ -137,5 +142,169 @@ func TestServer_EndToEndRemoteTriggerReportAndETagCache(t *testing.T) {
 	srv.ServeHTTP(recSnap304, reqSnap304)
 	if recSnap304.Code != http.StatusNotModified {
 		t.Fatalf("expected 304 for unchanged snapshot, got %d", recSnap304.Code)
+	}
+}
+
+func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
+	type sentReply struct {
+		OpenID  string
+		Content string
+		MsgID   string
+		MsgSeq  int
+	}
+	var mu sync.Mutex
+	var replies []sentReply
+	replyCh := make(chan sentReply, 10)
+
+	qqAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/app/getAppAccessToken":
+			_, _ = w.Write([]byte(`{"access_token":"chat-tok","expires_in":7200}`))
+		case strings.HasPrefix(r.URL.Path, "/v2/users/") && strings.HasSuffix(r.URL.Path, "/messages"):
+			openID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v2/users/"), "/messages")
+			var body struct {
+				Content string `json:"content"`
+				MsgID   string `json:"msg_id"`
+				MsgSeq  int    `json:"msg_seq"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			rec := sentReply{OpenID: openID, Content: body.Content, MsgID: body.MsgID, MsgSeq: body.MsgSeq}
+			mu.Lock()
+			replies = append(replies, rec)
+			mu.Unlock()
+			replyCh <- rec
+			_, _ = w.Write([]byte(`{"id":"ok-reply"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer qqAPI.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "hub.json"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+
+	disp := notify.New()
+	disp.QQBot.TokenURL = qqAPI.URL + "/app/getAppAccessToken"
+
+	srv, err := New(st, disp, nil, "")
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	fixedNow := time.Date(2026, 12, 25, 13, 30, 0, 0, time.UTC)
+	srv.Now = func() time.Time { return fixedNow }
+	srv.QQRefreshTimeout = 3 * time.Second
+	srv.QQRefreshSettle = 50 * time.Millisecond
+
+	// Configure QQBot enabled without TargetOpenID yet.
+	settings := st.Settings()
+	settings.Notify.QQBot = model.QQBotConfig{
+		Enabled:    true,
+		AppID:      "1020001",
+		AppSecret:  "secret-1",
+		TargetType: "c2c",
+		APIBaseURL: qqAPI.URL,
+	}
+	if err := st.UpdateSettings(settings, fixedNow); err != nil {
+		t.Fatalf("update settings: %v", err)
+	}
+
+	// 1. Unbound user sends "额度" -> prompted to bind first.
+	srv.HandleQQBotMessage(context.Background(), qqbot.InboundMessage{
+		Scene:   qqbot.SceneC2C,
+		OpenID:  "OWNER_OPENID",
+		MsgID:   "m-1",
+		Content: "额度",
+	})
+	r1 := <-replyCh
+	if !strings.Contains(r1.Content, "绑定") || r1.MsgSeq != 1 {
+		t.Fatalf("expected bind prompt, got %+v", r1)
+	}
+
+	// 2. Owner sends "绑定" -> atomically persisted as TargetOpenID.
+	srv.HandleQQBotMessage(context.Background(), qqbot.InboundMessage{
+		Scene:   qqbot.SceneC2C,
+		OpenID:  "OWNER_OPENID",
+		MsgID:   "m-2",
+		Content: "绑定",
+	})
+	r2 := <-replyCh
+	if !strings.Contains(r2.Content, "绑定成功") {
+		t.Fatalf("expected bind success, got %+v", r2)
+	}
+	if got := st.Settings().Notify.QQBot.TargetOpenID; got != "OWNER_OPENID" {
+		t.Fatalf("expected TargetOpenID persisted, got %q", got)
+	}
+
+	// 3. Stranger sends "额度" -> silently ignored.
+	srv.HandleQQBotMessage(context.Background(), qqbot.InboundMessage{
+		Scene:   qqbot.SceneC2C,
+		OpenID:  "STRANGER_OPENID",
+		MsgID:   "m-3",
+		Content: "额度",
+	})
+	select {
+	case unexpected := <-replyCh:
+		t.Fatalf("stranger should be ignored, got reply %+v", unexpected)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// 4. Bring one collector node online, then owner sends "刷新".
+	st.PollCommand("pc-1", "办公电脑", "chrome_extension", "alice@gmail.com", fixedNow)
+	srv.HandleQQBotMessage(context.Background(), qqbot.InboundMessage{
+		Scene:   qqbot.SceneC2C,
+		OpenID:  "OWNER_OPENID",
+		MsgID:   "m-4",
+		Content: "刷新",
+	})
+	rAck := <-replyCh
+	if rAck.MsgID != "m-4" || rAck.MsgSeq != 1 || !strings.Contains(rAck.Content, "下发实时采集指令") {
+		t.Fatalf("expected immediate ack with seq=1, got %+v", rAck)
+	}
+
+	// Collector polls command and posts fresh quota report via HTTP.
+	cmd := st.PollCommand("pc-1", "办公电脑", "chrome_extension", "alice@gmail.com", fixedNow)
+	if cmd == nil {
+		t.Fatalf("expected enqueued refresh_now command")
+	}
+	rem5h := 88
+	remW := 70
+	vidRem := 920
+	vidTot := 1000
+	repJSON, _ := json.Marshal(model.ReportRequest{
+		NodeID: "pc-1",
+		Account: model.ReportAccountInput{
+			Email: "alice@gmail.com",
+			Label: "主号",
+			Tier:  "ai_pro",
+		},
+		Coding: &model.ReportCodingInput{
+			RemainingPct:       &rem5h,
+			WeeklyRemainingPct: &remW,
+		},
+		Video: &model.ReportVideoInput{
+			Remaining:    &vidRem,
+			MonthlyTotal: &vidTot,
+		},
+		CommandID: cmd.ID,
+	})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/report", bytes.NewReader(repJSON)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("report failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Passive reply #2 arrives with msg_seq=2 and fresh quota data!
+	select {
+	case rDone := <-replyCh:
+		if rDone.MsgID != "m-4" || rDone.MsgSeq != 2 {
+			t.Fatalf("expected follow-up seq=2 for m-4, got %+v", rDone)
+		}
+		if !strings.Contains(rDone.Content, "实时采集已完成") || !strings.Contains(rDone.Content, "88%") || !strings.Contains(rDone.Content, "70%") {
+			t.Fatalf("expected fresh quota summary, got %q", rDone.Content)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for QQ refresh follow-up reply")
 	}
 }

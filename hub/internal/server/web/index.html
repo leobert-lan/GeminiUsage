@@ -3,117 +3,134 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-  <meta name="theme-color" content="#0b1020" />
-  <title>AI 额度总端 · Jetson Hub</title>
+  <meta name="theme-color" content="#09090b" />
+  <title>GeminiUsage · 额度总览</title>
   <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
   <main class="wrap">
-    <header class="top">
-      <div>
-        <h1>AI 额度总端</h1>
-        <div id="metaLine" class="muted xs">连接中...</div>
+    <!-- 极简顶栏 -->
+    <header class="topbar">
+      <div class="brand-group">
+        <h1>GeminiUsage</h1>
+        <button id="btnNodes" class="status-pill" type="button" title="查看采集节点">
+          <span id="nodeDot" class="dot"></span>
+          <span id="nodePillText">连接中</span>
+        </button>
+        <span id="syncAge" class="sync-age"></span>
       </div>
-      <div class="row">
-        <button id="btnTriggerAll" class="btn primary">🔄 远程查余额</button>
-        <button id="btnReload" class="btn">刷新</button>
-        <button id="btnSettings" class="btn">设置</button>
+      <div class="top-actions">
+        <button id="btnTriggerAll" class="btn primary" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          <span>刷新余额</span>
+        </button>
+        <button id="btnAddAcc" class="btn icon" type="button" title="添加账号" aria-label="添加账号">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <button id="btnSettings" class="btn icon" type="button" title="推送与巡检设置" aria-label="设置">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        </button>
       </div>
     </header>
 
-    <section id="authBar" class="card warn hidden">
-      <div class="row between">
-        <span>此总端已启用访问密钥（X-Hub-Token）</span>
-        <div class="row">
-          <input id="hubTokenInput" type="password" placeholder="输入 Token" class="inp sm" />
-          <button id="btnSaveToken" class="btn primary xs">确认</button>
-        </div>
+    <!-- 访问密钥输入栏（仅在 401 时显示） -->
+    <section id="authBar" class="auth-bar hidden">
+      <span>需要访问密钥 (X-Hub-Token)</span>
+      <div class="row">
+        <input id="hubTokenInput" type="password" placeholder="输入密钥" class="inp sm" />
+        <button id="btnSaveToken" class="btn primary sm" type="button">确认</button>
       </div>
     </section>
 
-    <section id="heroGrid" class="grid2"></section>
-    <section id="alertsBox" class="stack"></section>
+    <!-- 唯一决策结论栏 -->
+    <section id="decisionBar" class="decision-bar"></section>
 
-    <section class="card">
-      <div class="row between">
-        <h2>在线采集节点（电脑 / Profile）</h2>
-        <span id="nodeStats" class="muted xs"></span>
-      </div>
-      <div id="nodesBox" class="chips"></div>
-    </section>
+    <!-- 仅在存在真实全员重置舆情事件时显示 -->
+    <section id="eventStrip" class="event-strip hidden"></section>
 
-    <div class="row between sec-head">
-      <h2>多账号资产明细</h2>
-      <button id="btnAddAcc" class="btn xs">+ 手动添加</button>
-    </div>
-    <section id="accountsBox" class="grid-acc"></section>
-
-    <section class="card">
-      <div class="row between">
-        <h2>全员重置舆情哨兵</h2>
-        <button id="btnCheckSentinel" class="btn xs">立即巡检</button>
-      </div>
-      <div id="sentinelBox" class="muted xs" style="margin-top:6px;"></div>
-    </section>
+    <!-- 核心账号额度矩阵 -->
+    <section id="accountsBox" class="acc-grid"></section>
   </main>
 
-  <!-- 手动添加/编辑账号 -->
-  <div id="accModal" class="modal hidden">
+  <!-- 采集节点面板（点顶栏在线状态弹出） -->
+  <div id="nodesModal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="sheet">
-      <div class="row between">
+      <div class="sheet-head">
+        <h3>采集节点</h3>
+        <button id="btnCloseNodes" class="btn icon sm" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div id="nodesList" class="nodes-list"></div>
+    </div>
+  </div>
+
+  <!-- 添加 / 校准账号弹窗 -->
+  <div id="accModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="sheet">
+      <div class="sheet-head">
         <h3 id="accModalTitle">添加账号</h3>
-        <button id="btnCloseAcc" class="btn xs">✕</button>
+        <button id="btnCloseAcc" class="btn icon sm" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div id="quickActionsBar" class="quick-bar hidden">
+        <button type="button" class="btn sm" data-quick="ready">标记满血</button>
+        <button type="button" class="btn sm" data-quick="cooldown">标记冷却</button>
+        <button type="button" class="btn sm" data-quick="reset_video">积分回满</button>
+        <button type="button" class="btn sm danger" id="btnDeleteAcc">删除账号</button>
       </div>
       <form id="accForm" class="form-grid">
         <input type="hidden" id="aId" />
-        <label>别名 *<input id="aLabel" required placeholder="如：主号 · 办公" /></label>
+        <label>账号名称 *<input id="aLabel" required placeholder="如：主号 / alice" /></label>
         <label>Google 邮箱<input id="aEmail" type="email" placeholder="用于自动合并上报" /></label>
-        <label>套餐<select id="aTier">
+        <label>订阅套餐<select id="aTier">
           <option value="ai_pro">Google AI Pro</option>
           <option value="ai_ultra">Google AI Ultra</option>
           <option value="free">Free</option>
         </select></label>
-        <label>账单清零日(1-31)<input id="aDay" type="number" min="1" max="31" value="1" /></label>
-        <label>编程短窗余量(%)<input id="aCodingPct" type="number" min="0" max="100" value="100" /></label>
-        <label>周池余量(-1未知)<input id="aWeekPct" type="number" min="-1" max="100" value="-1" /></label>
-        <label>剩余视频积分<input id="aVideoRem" type="number" min="0" value="1000" /></label>
-        <label>每月视频总额<input id="aVideoTotal" type="number" min="0" value="1000" /></label>
-        <div class="full row end">
+        <label>账单清零日 (0未知)<input id="aDay" type="number" min="0" max="31" value="0" /></label>
+        <label>5H 额度 % (-1未知)<input id="aCodingPct" type="number" min="-1" max="100" value="-1" /></label>
+        <label>周总额度 % (-1未知)<input id="aWeekPct" type="number" min="-1" max="100" value="-1" /></label>
+        <label>AI 积分剩余 (-1未知)<input id="aVideoRem" type="number" min="-1" value="-1" /></label>
+        <label>AI 积分月总额<input id="aVideoTotal" type="number" min="0" value="0" /></label>
+        <div class="full row end" style="margin-top:6px">
           <button type="submit" class="btn primary">保存</button>
         </div>
       </form>
     </div>
   </div>
 
-  <!-- 推送与舆情设置 -->
-  <div id="cfgModal" class="modal hidden">
+  <!-- 推送通知设置弹窗 -->
+  <div id="cfgModal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="sheet">
-      <div class="row between">
-        <h3>推送渠道与舆情监控设置</h3>
-        <button id="btnCloseCfg" class="btn xs">✕</button>
+      <div class="sheet-head">
+        <h3>推送通知设置</h3>
+        <button id="btnCloseCfg" class="btn icon sm" type="button" aria-label="关闭">✕</button>
       </div>
       <form id="cfgForm" class="form-grid">
         <label class="full">Bark 推送地址（iOS）<input id="cBarkUrl" placeholder="https://api.day.app/你的Key" /></label>
-        <label><input id="cBarkOn" type="checkbox" /> 启用 Bark</label>
-        <label><input id="cNtfyOn" type="checkbox" /> 启用 ntfy</label>
+        <label class="chk"><input id="cBarkOn" type="checkbox" /> 启用 Bark</label>
+        <label class="chk"><input id="cNtfyOn" type="checkbox" /> 启用 ntfy</label>
         <label class="full">ntfy 主题地址<input id="cNtfyUrl" placeholder="https://ntfy.sh/你的私密主题" /></label>
 
-        <label class="full">QQ 机器人 OneBot v11 HTTP 地址（NapCat / Lagrange）<input id="cQqUrl" placeholder="http://127.0.0.1:3000" /></label>
-        <label><input id="cQqOn" type="checkbox" /> 启用 QQ 推送</label>
-        <label>目标类型<select id="cQqType">
-          <option value="private">私聊 (QQ号)</option>
-          <option value="group">群聊 (群号)</option>
+        <div class="subpanel full">
+          <div class="row between">
+            <span class="sublabel">QQ 官方机器人（API v2 · WebSocket）</span>
+            <span id="qqStatusBadge" class="qq-status">未启用</span>
+          </div>
+          <div id="qqStatusDetail" class="muted xs" style="margin-top:4px">填入 AppID 与 AppSecret 保存后自动连线；首次私聊机器人发「绑定」即可写入 OpenID。</div>
+        </div>
+        <label class="chk full"><input id="cQqOn" type="checkbox" /> 启用 QQ 官方机器人（双向查额度 + 主动推送）</label>
+        <label>AppID<input id="cQqAppId" placeholder="例如 102000000" autocomplete="off" /></label>
+        <label>AppSecret<input id="cQqSecret" type="password" placeholder="仅创建时展示一次" autocomplete="off" /></label>
+        <label>会话类型<select id="cQqScene">
+          <option value="c2c">单聊 C2C（推荐）</option>
+          <option value="group">群聊 @机器人</option>
         </select></label>
-        <label>QQ号 / 群号<input id="cQqTarget" type="number" placeholder="如 123456789" /></label>
-        <label>Access Token(可选)<input id="cQqToken" type="password" /></label>
+        <label>绑定 OpenID<input id="cQqOpenId" placeholder="留空后私聊发「绑定」自动写入" autocomplete="off" /></label>
 
-        <label><input id="cNotifyReset" type="checkbox" /> 全员重置时推送</label>
-        <label><input id="cNotifyRemote" type="checkbox" /> 远程采集完成时推送</label>
-        <label class="full">重置舆情 RSS 源（每行一个）<textarea id="cFeeds" rows="2"></textarea></label>
+        <label class="chk full"><input id="cNotifyRemote" type="checkbox" /> 远程采集完成时推送</label>
 
-        <div class="full row between">
+        <div class="full row between" style="margin-top:6px">
           <button type="button" id="btnTestPush" class="btn">发送测试推送</button>
-          <button type="submit" class="btn primary">保存配置</button>
+          <button type="submit" class="btn primary">保存设置</button>
         </div>
       </form>
     </div>

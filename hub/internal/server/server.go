@@ -18,14 +18,17 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"gemini-usage-hub/internal/advisor"
 	"gemini-usage-hub/internal/model"
 	"gemini-usage-hub/internal/notify"
+	"gemini-usage-hub/internal/qqbot"
 	"gemini-usage-hub/internal/sentinel"
 	"gemini-usage-hub/internal/store"
 )
@@ -41,11 +44,17 @@ type cachedAsset struct {
 }
 
 type Server struct {
-	Store    *store.Store
-	Notifier *notify.Dispatcher
-	Sentinel *sentinel.Sentinel
-	Token    string // Optional shared secret (X-Hub-Token)
-	Now      func() time.Time
+	Store            *store.Store
+	Notifier         *notify.Dispatcher
+	Sentinel         *sentinel.Sentinel
+	QQBot            *qqbot.Runner
+	Token            string // Optional shared secret (X-Hub-Token)
+	Now              func() time.Time
+	QQRefreshTimeout time.Duration
+	QQRefreshSettle  time.Duration
+
+	qqWaitMu  sync.Mutex
+	qqWaiters map[string]*qqRefreshWaiter
 
 	assets map[string]cachedAsset
 	mux    *http.ServeMux
@@ -59,14 +68,18 @@ func New(st *store.Store, notifier *notify.Dispatcher, sent *sentinel.Sentinel, 
 		sent = sentinel.New()
 	}
 	srv := &Server{
-		Store:    st,
-		Notifier: notifier,
-		Sentinel: sent,
-		Token:    strings.TrimSpace(token),
-		Now:      time.Now,
-		assets:   make(map[string]cachedAsset),
-		mux:      http.NewServeMux(),
+		Store:            st,
+		Notifier:         notifier,
+		Sentinel:         sent,
+		Token:            strings.TrimSpace(token),
+		Now:              time.Now,
+		QQRefreshTimeout: 150 * time.Second,
+		QQRefreshSettle:  5 * time.Second,
+		qqWaiters:        make(map[string]*qqRefreshWaiter),
+		assets:           make(map[string]cachedAsset),
+		mux:              http.NewServeMux(),
 	}
+	srv.QQBot = qqbot.NewRunner(notifier.QQBot, srv.qqBotGatewayConfig, srv.HandleQQBotMessage)
 
 	if err := srv.loadEmbeddedAssets(); err != nil {
 		return nil, err
@@ -232,9 +245,12 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	holidayAlert := data.Sentinel.HolidayAlert
-	if holidayAlert == "" {
-		holidayAlert = sentinel.ComputeHolidayAlert(now)
+	holidayAlert := ""
+	if data.Settings.Sentinel.Enabled {
+		holidayAlert = data.Sentinel.HolidayAlert
+		if holidayAlert == "" {
+			holidayAlert = sentinel.ComputeHolidayAlert(now)
+		}
 	}
 	plan := advisor.BuildPlan(data.Accounts, now, data.Settings, holidayAlert)
 
@@ -267,17 +283,38 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	log.Printf("[hub] report: node=%s email=%s cmd=%s 5h=%d%% week=%d%% video=%d",
+		req.NodeID, acc.Email, req.CommandID, acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct, acc.Video.Remaining)
+
+	// Wake any pending QQ "刷新" session waiting for this commandID.
+	handledByQQ := s.notifyQQRefreshReport(req.CommandID, req.NodeID)
 
 	// Optional push notification when a remote-triggered capture finishes
 	cfg := s.Store.Settings().Notify
 	if req.CommandID != "" && cfg.NotifyOnRemoteDone {
-		go func(account model.Account) {
+		if handledByQQ {
+			// Avoid duplicate QQ push when the QQ refresh waiter will deliver the full summary.
+			cfg.QQBot.Enabled = false
+		}
+		go func(account model.Account, ncfg model.NotifySettings) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			title := "远程额度上报完成"
-			body := fmt.Sprintf("账号「%s」：编程 %d%%，视频积分 %d", account.Label, account.Coding.RemainingPct, account.Video.Remaining)
-			s.Notifier.SendAll(ctx, cfg, title, body)
-		}(acc)
+			c5h := "未采集"
+			if account.Coding.RemainingPct >= 0 {
+				c5h = fmt.Sprintf("%d%%", account.Coding.RemainingPct)
+			}
+			cw := "未采集"
+			if account.Coding.WeeklyRemainingPct >= 0 {
+				cw = fmt.Sprintf("%d%%", account.Coding.WeeklyRemainingPct)
+			}
+			vid := "未采集"
+			if account.Video.Remaining >= 0 {
+				vid = fmt.Sprintf("%d", account.Video.Remaining)
+			}
+			body := fmt.Sprintf("账号「%s」：5H %s / 周池 %s，AI 积分 %s", account.Label, c5h, cw, vid)
+			s.Notifier.SendAll(ctx, ncfg, title, body)
+		}(acc, cfg)
 	}
 
 	writeJSON(w, r, http.StatusOK, map[string]any{
@@ -305,6 +342,7 @@ func (s *Server) handleTriggerCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	log.Printf("[hub] trigger: cmd=%s target=%s action=%s reason=%s", cmd.ID, cmd.TargetNodeID, cmd.Action, cmd.Reason)
 	writeJSON(w, r, http.StatusOK, map[string]any{
 		"ok":      true,
 		"command": cmd,
@@ -329,6 +367,9 @@ func (s *Server) handlePollCommand(w http.ResponseWriter, r *http.Request) {
 		strings.TrimSpace(q.Get("email")),
 		s.Now(),
 	)
+	if cmd != nil {
+		log.Printf("[hub] poll dispatch: node=%s -> cmd=%s (%s)", nodeID, cmd.ID, cmd.Reason)
+	}
 	writeJSON(w, r, http.StatusOK, map[string]any{
 		"ok":      true,
 		"command": cmd,
@@ -354,6 +395,7 @@ func (s *Server) handleAckCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	log.Printf("[hub] ack: cmd=%s node=%s status=%s msg=%s", req.CommandID, req.NodeID, req.Status, req.Message)
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -426,8 +468,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, r, http.StatusOK, map[string]any{
-			"ok":       true,
-			"settings": s.Store.Settings(),
+			"ok":          true,
+			"settings":    s.Store.Settings(),
+			"qqbotStatus": s.QQBotStatus(),
 		})
 	case http.MethodPut, http.MethodPost:
 		var next model.Settings
@@ -439,7 +482,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-		writeJSON(w, r, http.StatusOK, map[string]any{"ok": true, "settings": s.Store.Settings()})
+		s.ReloadQQBot()
+		writeJSON(w, r, http.StatusOK, map[string]any{
+			"ok":          true,
+			"settings":    s.Store.Settings(),
+			"qqbotStatus": s.QQBotStatus(),
+		})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}

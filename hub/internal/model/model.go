@@ -35,9 +35,10 @@
 //	}
 //
 // 概念边界与哨兵值约定：
-//   - CodingQuota.WeeklyRemainingPct == -1 表示“未采集到周上限余量”，调度模型按默认充裕处理。
-//   - VideoQuota.Remaining == -1（仅上报体中）表示本次上报不含视频积分字段，合并时保留旧值。
-//   - CodingQuota.ResetAt 为空字符串表示当前无冷却倒计时；若已早于 now，调度引擎动态视为回满。
+//   - CodingQuota.Status == "unknown" 或 RemainingPct == -1 表示“尚未采集到 5h 编程额度”，不参与推荐排序，绝不伪造为 100%。
+//   - CodingQuota.WeeklyRemainingPct == -1 表示“未采集到周总额度（Weekly limit）”。
+//   - VideoQuota.Remaining == -1 表示“尚未采集到 AI/视频积分”，不触发临期清零预警，绝不伪造为满额。
+//   - CodingQuota.ResetAt / WeeklyResetAt 为空字符串表示当前无重置倒计时；若早于 now，调度引擎动态视为回满。
 package model
 
 import "time"
@@ -88,18 +89,21 @@ func GetTierPreset(tier string) TierPreset {
 }
 
 type ModelQuotaItem struct {
-	Name         string `json:"name"`
-	RemainingPct int    `json:"remainingPct"`
-	ResetText    string `json:"resetText,omitempty"`
+	Name               string `json:"name"`
+	RemainingPct       int    `json:"remainingPct"`                 // 5h window remaining (-1 if unknown)
+	WeeklyRemainingPct *int   `json:"weeklyRemainingPct,omitempty"` // nil if unknown; 0..100 if known
+	ResetText          string `json:"resetText,omitempty"`
+	WeeklyResetText    string `json:"weeklyResetText,omitempty"`
 }
 
 type CodingQuota struct {
-	Status             string           `json:"status"` // "ready" | "low" | "cooldown"
-	RemainingPct       int              `json:"remainingPct"`
-	WeeklyRemainingPct int              `json:"weeklyRemainingPct"` // -1 means unknown/not reported
+	Status             string           `json:"status"`             // "unknown" | "ready" | "low" | "cooldown"
+	RemainingPct       int              `json:"remainingPct"`       // -1 means unknown/not captured; 0..100 when known
+	WeeklyRemainingPct int              `json:"weeklyRemainingPct"` // -1 means unknown/not captured; 0..100 when known
 	WindowHours        int              `json:"windowHours"`
-	ResetAt            string           `json:"resetAt,omitempty"`    // RFC3339
-	LastUsedAt         string           `json:"lastUsedAt,omitempty"` // RFC3339
+	ResetAt            string           `json:"resetAt,omitempty"`       // RFC3339 (5h window reset)
+	WeeklyResetAt      string           `json:"weeklyResetAt,omitempty"` // RFC3339 (Weekly pool reset)
+	LastUsedAt         string           `json:"lastUsedAt,omitempty"`    // RFC3339
 	LastSyncedAt       string           `json:"lastSyncedAt,omitempty"`
 	Models             []ModelQuotaItem `json:"models,omitempty"`
 	Source             string           `json:"source,omitempty"` // "manual" | "antigravity_web" | "cli"
@@ -178,7 +182,24 @@ type NtfyConfig struct {
 	AuthToken string `json:"authToken,omitempty"`
 }
 
-// OneBotConfig targets OneBot v11 HTTP APIs (NapCat / Lagrange / LLOneBot) for QQ bots.
+// QQBotConfig targets Tencent Official QQ Bot OpenAPI v2 (q.qq.com/qqbot/openclaw)
+// using OAuth2 AppID/AppSecret, outbound WebSocket Gateway (GROUP_AND_C2C_EVENT),
+// and REST v2 messaging without requiring NapCat, a secondary QQ account, or a public domain.
+//
+// 概念约定：
+//   - TargetOpenID 为空时处于「待绑定」状态：在 QQ 给机器人发送「绑定」后由总端原子写入，
+//     绑定后仅响应已绑定的 user_openid / group_openid，防止陌生人触发远程采集。
+//   - APIBaseURL 留空默认使用 https://api.sgroup.qq.com。
+type QQBotConfig struct {
+	Enabled      bool   `json:"enabled"`
+	AppID        string `json:"appId"`
+	AppSecret    string `json:"appSecret,omitempty"`
+	TargetType   string `json:"targetType"`             // "c2c" (default, private chat) | "group"
+	TargetOpenID string `json:"targetOpenId,omitempty"` // Bound user_openid or group_openid
+	APIBaseURL   string `json:"apiBaseUrl,omitempty"`   // Optional override (e.g. sandbox)
+}
+
+// OneBotConfig targets legacy OneBot v11 HTTP APIs (NapCat / Lagrange / LLOneBot).
 type OneBotConfig struct {
 	Enabled     bool   `json:"enabled"`
 	APIBaseURL  string `json:"apiBaseUrl"` // e.g. http://127.0.0.1:3000
@@ -195,6 +216,7 @@ type WebhookConfig struct {
 type NotifySettings struct {
 	Bark               BarkConfig    `json:"bark"`
 	Ntfy               NtfyConfig    `json:"ntfy"`
+	QQBot              QQBotConfig   `json:"qqbot"`
 	OneBot             OneBotConfig  `json:"onebot"`
 	Webhook            WebhookConfig `json:"webhook"`
 	NotifyOnReset      bool          `json:"notifyOnReset"`
@@ -237,14 +259,16 @@ type ReportAccountInput struct {
 }
 
 type ReportCodingInput struct {
-	Status             string           `json:"status,omitempty"`
-	RemainingPct       *int             `json:"remainingPct,omitempty"`
-	WeeklyRemainingPct *int             `json:"weeklyRemainingPct,omitempty"`
-	WindowHours        int              `json:"windowHours,omitempty"`
-	ResetAt            string           `json:"resetAt,omitempty"`
-	CooldownMinutes    *int             `json:"cooldownMinutes,omitempty"`
-	Models             []ModelQuotaItem `json:"models,omitempty"`
-	Source             string           `json:"source,omitempty"`
+	Status                string           `json:"status,omitempty"`
+	RemainingPct          *int             `json:"remainingPct,omitempty"`
+	WeeklyRemainingPct    *int             `json:"weeklyRemainingPct,omitempty"`
+	WindowHours           int              `json:"windowHours,omitempty"`
+	ResetAt               string           `json:"resetAt,omitempty"`
+	CooldownMinutes       *int             `json:"cooldownMinutes,omitempty"`
+	WeeklyResetAt         string           `json:"weeklyResetAt,omitempty"`
+	WeeklyCooldownMinutes *int             `json:"weeklyCooldownMinutes,omitempty"`
+	Models                []ModelQuotaItem `json:"models,omitempty"`
+	Source                string           `json:"source,omitempty"`
 }
 
 type ReportVideoInput struct {
@@ -272,17 +296,16 @@ func DefaultSettings() Settings {
 		ExpiryWarningDays: 7,
 		Notify: NotifySettings{
 			Bark:               BarkConfig{Group: "GeminiUsage"},
+			QQBot:              QQBotConfig{TargetType: "c2c"},
 			OneBot:             OneBotConfig{TargetType: "private"},
-			NotifyOnReset:      true,
+			NotifyOnReset:      false,
 			NotifyOnExpiring:   true,
 			NotifyOnRemoteDone: false,
 		},
 		Sentinel: SentinelSettings{
-			Enabled:         true,
+			Enabled:         false,
 			IntervalMinutes: 30,
-			FeedURLs: []string{
-				"https://www.reddit.com/r/google_antigravity/new/.rss",
-			},
+			FeedURLs:        []string{},
 		},
 	}
 }

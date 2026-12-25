@@ -4,7 +4,8 @@
   let lastEtag = '';
   let lastData = null;
 
-  const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const esc = (s) =>
+    String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const getToken = () => localStorage.getItem(TOKEN_KEY) || '';
   const toast = (m) => {
     const t = $('toast');
@@ -34,115 +35,223 @@
   }
 
   function relTime(iso) {
-    if (!iso) return '从未';
+    if (!iso) return '未同步';
     const sec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
-    if (sec < 60) return `${sec}秒前`;
+    if (sec < 60) return '刚刚';
     if (sec < 3600) return `${Math.floor(sec / 60)}分钟前`;
-    return `${Math.floor(sec / 3600)}小时前`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)}小时前`;
+    return `${Math.floor(sec / 86400)}天前`;
+  }
+
+  function pctTone(pct) {
+    if (pct < 0) return 'unk';
+    if (pct === 0) return 'bad';
+    if (pct <= 35) return 'warn';
+    return 'ok';
+  }
+
+  function statusDotClass(coding) {
+    if (!coding.known || coding.status === 'unknown') return '';
+    if (coding.status === 'cooldown') return 'bad';
+    if (coding.status === 'low') return 'warn';
+    return 'ok';
+  }
+
+  function renderMeterRow(label, pct, resetText) {
+    const known = pct >= 0;
+    const tone = pctTone(pct);
+    const width = known ? Math.max(0, Math.min(100, pct)) : 0;
+    const fillCls = tone === 'warn' ? 'warn' : tone === 'bad' ? 'bad' : '';
+    const pctCls = !known ? 'unk' : tone === 'warn' ? 'warn' : tone === 'bad' ? 'bad' : '';
+    return `
+      <div class="q-row">
+        <span class="q-label">${esc(label)}</span>
+        <div class="q-track ${known ? '' : 'unk'}">
+          ${known ? `<i class="q-fill ${fillCls}" style="width:${width}%"></i>` : ''}
+        </div>
+        <div class="q-val">
+          <span class="q-pct ${pctCls}">${known ? `${pct}%` : '未采集'}</span>
+          <span class="q-reset">${esc(resetText || '')}</span>
+        </div>
+      </div>`;
+  }
+
+  function renderModelBreakdown(models) {
+    if (!Array.isArray(models) || models.length === 0) return '';
+    return `<div class="model-list">${models
+      .map((m) => {
+        const p5 = m.remainingPct >= 0 ? `${m.remainingPct}%` : '—';
+        const pw = m.weeklyRemainingPct !== undefined && m.weeklyRemainingPct !== null && m.weeklyRemainingPct >= 0
+          ? `${m.weeklyRemainingPct}%`
+          : null;
+        return `<div class="model-row">
+          <span class="model-name">${esc(m.name)}</span>
+          <div class="model-vals">
+            <div><span>5H</span>${p5}</div>
+            ${pw !== null ? `<div><span>周</span>${pw}</div>` : ''}
+          </div>
+        </div>`;
+      })
+      .join('')}</div>`;
+  }
+
+  function renderDecision(plan) {
+    const bc = plan.codingPlan.recommended;
+    const nr = plan.codingPlan.nextRecovery;
+    const bv = plan.videoPlan.recommended;
+
+    let codingNameHtml;
+    let codingMetaHtml;
+    if (bc) {
+      const parts = [];
+      if (bc.coding.remainingPct >= 0) parts.push(`5H ${bc.coding.remainingPct}%`);
+      if (bc.coding.weeklyRemainingPct >= 0) parts.push(`周池 ${bc.coding.weeklyRemainingPct}%`);
+      codingNameHtml = `<span class="dec-name">${esc(bc.account.label)}</span>`;
+      codingMetaHtml = `<span class="dec-meta">${esc(parts.join(' · '))}</span>`;
+    } else if (nr) {
+      const wait = nr.coding.weeklyRemainingPct === 0 && nr.coding.weeklyCooldownText
+        ? nr.coding.weeklyCooldownText
+        : nr.coding.cooldownText;
+      codingNameHtml = `<span class="dec-name muted">全部冷却中</span>`;
+      codingMetaHtml = `<span class="dec-meta bad">最快 ${esc(nr.account.label)}${wait ? ` (${esc(wait)})` : ''}</span>`;
+    } else {
+      codingNameHtml = `<span class="dec-name muted">等待采集真实额度</span>`;
+      codingMetaHtml = `<span class="dec-meta">点右上角刷新或扩展采集</span>`;
+    }
+
+    let videoNameHtml;
+    let videoMetaHtml;
+    if (bv) {
+      const bal = bv.video.monthlyTotal > 0
+        ? `${bv.video.remaining.toLocaleString()} / ${bv.video.monthlyTotal.toLocaleString()}`
+        : `${bv.video.remaining.toLocaleString()} 积分`;
+      const exp = bv.video.daysLeft > 0 ? ` · ${bv.video.daysLeft}天清零` : '';
+      videoNameHtml = `<span class="dec-name">${esc(bv.account.label)}</span>`;
+      videoMetaHtml = `<span class="dec-meta ${bv.video.expiringSoon ? 'warn' : ''}">${esc(bal + exp)}</span>`;
+    } else {
+      videoNameHtml = `<span class="dec-name muted">暂无积分数据</span>`;
+      videoMetaHtml = `<span class="dec-meta">未采集</span>`;
+    }
+
+    $('decisionBar').innerHTML = `
+      <div class="dec-cell">
+        <span class="dec-kicker">编程首选</span>
+        <div class="dec-main">${codingNameHtml}${codingMetaHtml}</div>
+      </div>
+      <div class="dec-cell">
+        <span class="dec-kicker">AI 积分优先</span>
+        <div class="dec-main">${videoNameHtml}${videoMetaHtml}</div>
+      </div>`;
+  }
+
+  function renderNodes(nodes) {
+    const onlineCount = nodes.filter((n) => n.online).length;
+    $('nodeDot').className = `dot ${onlineCount > 0 ? 'ok' : ''}`;
+    $('nodePillText').textContent = nodes.length ? `${onlineCount} 节点在线` : '无节点';
+
+    $('nodesList').innerHTML = nodes.length
+      ? nodes
+          .map(
+            (n) => `<div class="node-row">
+              <div class="row" style="gap:8px">
+                <span class="dot ${n.online ? 'ok' : ''}"></span>
+                <div>
+                  <div style="font-size:13px;font-weight:500">${esc(n.label || n.nodeId)}</div>
+                  <div class="muted xs">${esc(n.accountEmail || n.nodeId)} · ${relTime(n.lastSeenAt)}${n.pendingCommandId ? ' · 采集中' : ''}</div>
+                </div>
+              </div>
+              <button class="btn sm" type="button" data-trigger="${esc(n.nodeId)}">采集</button>
+            </div>`
+          )
+          .join('')
+      : '<div class="muted xs">尚未接入电脑节点。在 Chrome 扩展的「配置」中填写本服务地址即可上线。</div>';
   }
 
   function render(d) {
     lastData = d;
     $('authBar').classList.add('hidden');
     const { plan, nodes = [], sentinel = {} } = d;
-    const onlineCount = nodes.filter((n) => n.online).length;
-    $('metaLine').textContent = `Rev #${d.revision} · 更新于 ${relTime(d.updatedAt)} · ${onlineCount}/${nodes.length} 节点在线`;
 
-    const bc = plan.codingPlan.recommended;
-    const bv = plan.videoPlan.recommended;
-    $('heroGrid').innerHTML = `
-      <div class="card hero">
-        <div class="kicker">💻 此刻编程优先推荐</div>
-        <div class="big">${bc ? esc(bc.account.label) : '全部冷却中'}</div>
-        <div class="muted xs">${
-          bc
-            ? `${bc.preset.shortName} · 短窗 ${bc.coding.remainingPct}%${bc.coding.weeklyRemainingPct >= 0 ? ` · 周池 ${bc.coding.weeklyRemainingPct}%` : ''} · 得分 ${bc.coding.score}`
-            : plan.codingPlan.nextRecovery
-              ? `最快回满：${esc(plan.codingPlan.nextRecovery.account.label)} (${plan.codingPlan.nextRecovery.coding.cooldownText})`
-              : '点击右上角“远程查余额”或手动添加'
-        }</div>
-      </div>
-      <div class="card hero vid">
-        <div class="kicker">🎬 视频积分防浪费优先</div>
-        <div class="big">${bv ? esc(bv.account.label) : '无剩余积分'}</div>
-        <div class="muted xs">${
-          bv
-            ? `剩 ${bv.video.remaining}/${bv.video.monthlyTotal} · ${bv.video.daysLeft}天清零 · 约 ${bv.video.estVeoLiteRuns} 条 Veo Lite`
-            : '共剩余 0 积分'
-        }</div>
-      </div>`;
+    $('syncAge').textContent = relTime(d.updatedAt);
+    renderNodes(nodes);
+    renderDecision(plan);
 
-    $('alertsBox').innerHTML = (plan.suggestions || [])
-      .map((s) => `<div class="alert ${esc(s.level)}"><strong>${esc(s.title)}</strong><div class="muted xs">${esc(s.detail)}</div></div>`)
+    // Sentinel is paused by default; keep event strip hidden
+    $('eventStrip').classList.add('hidden');
+
+    const ranked = plan.codingPlan.ranking || plan.evaluated || [];
+    const topPickId = plan.codingPlan.recommended?.account?.id || '';
+
+    if (ranked.length === 0) {
+      $('accountsBox').innerHTML = `
+        <div class="empty-card">
+          <div>尚无账号额度数据</div>
+          <p>在电脑 Chrome 扩展中点击「后台采集」或打开 Antigravity 页面点击「采集当前页」，也可点击右上角 + 手动添加。</p>
+        </div>`;
+      return;
+    }
+
+    $('accountsBox').innerHTML = ranked
+      .map((item) => {
+        const { account: a, preset, coding: c, video: v } = item;
+        const syncIso = a.coding.lastSyncedAt || a.video.lastSyncedAt;
+        const subParts = [];
+        if (a.email) subParts.push(a.email);
+        if (syncIso) subParts.push(relTime(syncIso));
+
+        const reset5h = c.cooldownText ? `${c.cooldownText}` : '';
+        const resetW = c.weeklyCooldownText ? `${c.weeklyCooldownText}` : '';
+
+        let creditsHtml;
+        if (v.known) {
+          const bal = v.monthlyTotal > 0
+            ? `${v.remaining.toLocaleString()} / ${v.monthlyTotal.toLocaleString()}`
+            : `${v.remaining.toLocaleString()}`;
+          const exp = v.daysLeft > 0
+            ? `<span class="credits-exp ${v.expiringSoon ? 'warn' : ''}">${v.daysLeft}天清零</span>`
+            : '';
+          creditsHtml = `<span class="credits-val">${bal}</span>${exp}`;
+        } else {
+          creditsHtml = `<span class="credits-val unk">未采集</span>`;
+        }
+
+        // Only surface diagnostic excerpt when quota is still uncaptured
+        const diagHtml = !c.known && a.lastRawExcerpt
+          ? `<details class="diag">
+              <summary>未命中额度数字 · 查看抓取原文</summary>
+              <div class="excerpt">${esc(a.lastRawExcerpt)}</div>
+            </details>`
+          : '';
+
+        return `<article class="acc-card ${a.id === topPickId ? 'top-pick' : ''}" data-id="${esc(a.id)}">
+          <div class="acc-head">
+            <div class="acc-id">
+              <div class="acc-title-row">
+                <span class="dot ${statusDotClass(c)}"></span>
+                <span class="acc-name">${esc(a.label)}</span>
+                <span class="tier-tag ${preset.id === 'ai_ultra' ? 'ultra' : ''}">${esc(preset.shortName)}</span>
+              </div>
+              <div class="acc-sub">${esc(subParts.join(' · ') || '尚未同步')}</div>
+            </div>
+            <button class="acc-edit" type="button" data-edit="${esc(a.id)}">校准</button>
+          </div>
+
+          <div class="quota-rows">
+            ${renderMeterRow('5H 额度', c.remainingPct, reset5h)}
+            ${renderMeterRow('周总额度', c.weeklyRemainingPct, resetW)}
+          </div>
+
+          ${renderModelBreakdown(c.models)}
+
+          <div class="credits-foot">
+            <span class="q-label">AI 积分</span>
+            <div>${creditsHtml}</div>
+          </div>
+
+          ${diagHtml}
+        </article>`;
+      })
       .join('');
-
-    $('nodeStats').textContent = `${onlineCount} 在线 / 共 ${nodes.length}`;
-    $('nodesBox').innerHTML = nodes.length
-      ? nodes
-          .map(
-            (n) => `<div class="node-chip">
-              <span class="dot ${n.online ? 'on' : ''}"></span>
-              <span>${esc(n.label || n.nodeId)}</span>
-              <span class="muted">${relTime(n.lastSeenAt)}</span>
-              ${n.pendingCommandId ? '<span class="pill wn">执行中</span>' : ''}
-              <button class="btn xs" data-trigger="${esc(n.nodeId)}">查余额</button>
-            </div>`
-          )
-          .join('')
-      : '<span class="muted xs">尚未有电脑节点接入。在 Chrome 扩展中填入本机 Tailscale 地址后将自动上线。</span>';
-
-    $('accountsBox').innerHTML = (plan.evaluated || []).length
-      ? plan.evaluated
-          .map((item) => {
-            const { account: a, preset, coding: c, video: v } = item;
-            const stPill =
-              c.status === 'ready'
-                ? `<span class="pill ok">可用 ${c.remainingPct}%</span>`
-                : c.status === 'low'
-                  ? `<span class="pill wn">偏低 ${c.remainingPct}%</span>`
-                  : `<span class="pill dg">冷却 ${c.cooldownText}</span>`;
-            const modelsHtml = (c.models || []).length
-              ? `<div class="models">${c.models.map((m) => `<span class="pill">${esc(m.name)} ${m.remainingPct}%</span>`).join('')}</div>`
-              : '';
-            return `<article class="card" data-id="${esc(a.id)}">
-              <div class="row between">
-                <div><strong>${esc(a.label)}</strong> <span class="pill pro">${preset.shortName}</span>
-                <div class="muted xs">${esc(a.email || '未填邮箱')} · 同步 ${relTime(a.coding.lastSyncedAt || a.video.lastSyncedAt)}</div></div>
-                <button class="btn xs dg" data-del="${esc(a.id)}">删</button>
-              </div>
-              <div class="box">
-                <div class="row between xs"><span>💻 编程 (${c.windowHours}h${c.weeklyRemainingPct >= 0 ? ` / 周 ${c.weeklyRemainingPct}%` : ''})</span>${stPill}</div>
-                <div class="bar"><i class="${c.status === 'low' ? 'low' : c.status === 'cooldown' ? 'cd' : ''}" style="width:${c.remainingPct}%"></i></div>
-                ${modelsHtml}
-                <div class="row">
-                  <button class="btn xs ok" data-q="ready">满血</button>
-                  <button class="btn xs" data-q="low">30%</button>
-                  <button class="btn xs dg" data-q="cooldown">冷却</button>
-                </div>
-              </div>
-              <div class="box">
-                <div class="row between xs"><span>🎬 视频积分</span><span class="mono">${v.remaining}/${v.monthlyTotal} (${v.daysLeft}天清零)</span></div>
-                <div class="bar"><i class="${v.expiringSoon ? 'urg' : 'vid'}" style="width:${v.remainingPct}%"></i></div>
-                <div class="row between xs"><span class="muted">日耗建议 ${v.dailyBurnNeeded} · 约 ${v.estVeoLiteRuns} 条 Lite</span>
-                  <div class="row">
-                    <button class="btn xs" data-q="spend_lite">-Lite</button>
-                    <button class="btn xs" data-q="reset_video">满额</button>
-                  </div>
-                </div>
-              </div>
-              ${a.lastRawExcerpt ? `<details style="margin-top:6px"><summary class="muted xs">页面采集原文片段</summary><div class="excerpt">${esc(a.lastRawExcerpt)}</div></details>` : ''}
-            </article>`;
-          })
-          .join('')
-      : '<div class="card muted xs">暂无账号记录，可等待电脑扩展上报，或点击“+ 手动添加”。</div>';
-
-    const evs = (sentinel.recentEvents || [])
-      .slice(0, 4)
-      .map((e) => `<li><a href="${esc(e.link)}" target="_blank" rel="noreferrer" style="color:#38bdf8">${esc(e.title)}</a></li>`)
-      .join('');
-    $('sentinelBox').innerHTML = `上次巡检：${relTime(sentinel.lastCheckAt)} · ${esc(sentinel.lastStatus || '待运行')}${
-      evs ? `<ul style="margin:6px 0 0;padding-left:16px">${evs}</ul>` : ''
-    }`;
   }
 
   async function refresh(force = false) {
@@ -158,112 +267,219 @@
   }
 
   async function triggerRemote(nodeId = 'all') {
+    const btn = $('btnTriggerAll');
+    btn.disabled = true;
     try {
-      await api('/api/commands/trigger', { method: 'POST', body: { targetNodeId: nodeId, action: 'refresh_now', reason: 'mobile_ui' } });
-      toast(nodeId === 'all' ? '已下发全节点查余额指令，约 1 分钟内回报' : `已向 ${nodeId} 下发查余额指令`);
+      await api('/api/commands/trigger', {
+        method: 'POST',
+        body: { targetNodeId: nodeId, action: 'refresh_now', reason: 'web_ui' },
+      });
+      toast(nodeId === 'all' ? '已下发采集指令，等待电脑回报' : '已向该节点下发采集指令');
       setTimeout(() => refresh(true), 2500);
     } catch (e) {
       toast(e.message);
+    } finally {
+      setTimeout(() => { btn.disabled = false; }, 1200);
     }
   }
 
+  function openAccountModal(accountId = '') {
+    $('accForm').reset();
+    if (!accountId) {
+      $('accModalTitle').textContent = '添加账号';
+      $('aId').value = '';
+      $('aCodingPct').value = '-1';
+      $('aWeekPct').value = '-1';
+      $('aVideoRem').value = '-1';
+      $('aVideoTotal').value = '0';
+      $('aDay').value = '0';
+      $('quickActionsBar').classList.add('hidden');
+      $('accModal').classList.remove('hidden');
+      return;
+    }
+
+    const found = (lastData?.plan?.evaluated || []).find((x) => x.account.id === accountId);
+    if (!found) return;
+    const a = found.account;
+    $('accModalTitle').textContent = `校准 · ${a.label}`;
+    $('aId').value = a.id;
+    $('aLabel').value = a.label || '';
+    $('aEmail').value = a.email || '';
+    $('aTier').value = a.tier || 'ai_pro';
+    $('aDay').value = String(a.billingResetDay || 0);
+    $('aCodingPct').value = String(a.coding.remainingPct);
+    $('aWeekPct').value = String(a.coding.weeklyRemainingPct);
+    $('aVideoRem').value = String(a.video.remaining);
+    $('aVideoTotal').value = String(a.video.monthlyTotal || 0);
+    $('quickActionsBar').classList.remove('hidden');
+    $('accModal').classList.remove('hidden');
+  }
+
+  // Event bindings
   $('btnTriggerAll').onclick = () => triggerRemote('all');
-  $('btnReload').onclick = () => refresh(true);
+  $('btnAddAcc').onclick = () => openAccountModal('');
+  $('btnNodes').onclick = () => $('nodesModal').classList.remove('hidden');
+  $('btnCloseNodes').onclick = () => $('nodesModal').classList.add('hidden');
+  $('btnCloseAcc').onclick = () => $('accModal').classList.add('hidden');
+  $('btnCloseCfg').onclick = () => $('cfgModal').classList.add('hidden');
+
+  // Close modals on backdrop click
+  ['nodesModal', 'accModal', 'cfgModal'].forEach((id) => {
+    $(id).addEventListener('click', (e) => {
+      if (e.target === $(id)) $(id).classList.add('hidden');
+    });
+  });
+
   $('btnSaveToken').onclick = () => {
     localStorage.setItem(TOKEN_KEY, $('hubTokenInput').value.trim());
     lastEtag = '';
     refresh(true);
   };
 
-  $('nodesBox').onclick = (e) => {
+  $('nodesList').onclick = (e) => {
     const b = e.target.closest('button[data-trigger]');
-    if (b) triggerRemote(b.dataset.trigger);
+    if (b) {
+      triggerRemote(b.dataset.trigger);
+      $('nodesModal').classList.add('hidden');
+    }
   };
 
-  $('accountsBox').onclick = async (e) => {
-    const del = e.target.closest('button[data-del]');
-    if (del && confirm('确定删除该账号？')) {
-      await api(`/api/accounts/${encodeURIComponent(del.dataset.del)}`, { method: 'DELETE' });
-      toast('已删除');
+  $('accountsBox').onclick = (e) => {
+    const edit = e.target.closest('button[data-edit]');
+    if (edit) openAccountModal(edit.dataset.edit);
+  };
+
+  $('quickActionsBar').onclick = async (e) => {
+    const id = $('aId').value;
+    if (!id) return;
+    if (e.target.id === 'btnDeleteAcc') {
+      if (!confirm('确定删除该账号？')) return;
+      await api(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      $('accModal').classList.add('hidden');
+      toast('已删除账号');
       return refresh(true);
     }
-    const q = e.target.closest('button[data-q]');
+    const q = e.target.closest('button[data-quick]');
     if (q) {
-      const id = q.closest('article[data-id]').dataset.id;
-      await api(`/api/accounts/${encodeURIComponent(id)}/quick`, { method: 'POST', body: { action: q.dataset.q } });
+      await api(`/api/accounts/${encodeURIComponent(id)}/quick`, {
+        method: 'POST',
+        body: { action: q.dataset.quick },
+      });
+      $('accModal').classList.add('hidden');
       toast('已更新状态');
       return refresh(true);
     }
   };
 
-  // Manual account modal
-  $('btnAddAcc').onclick = () => {
-    $('accForm').reset();
-    $('aId').value = '';
-    $('accModal').classList.remove('hidden');
-  };
-  $('btnCloseAcc').onclick = () => $('accModal').classList.add('hidden');
   $('accForm').onsubmit = async (e) => {
     e.preventDefault();
+    const id = $('aId').value;
+    const prev = (lastData?.plan?.evaluated || []).find((x) => x.account.id === id)?.account;
+    const rem5h = Number($('aCodingPct').value);
+    const remWeek = Number($('aWeekPct').value);
+    const vidRem = Number($('aVideoRem').value);
+    const vidTot = Number($('aVideoTotal').value);
+
     await api('/api/accounts', {
       method: 'POST',
       body: {
-        id: $('aId').value,
-        label: $('aLabel').value,
-        email: $('aEmail').value,
+        id,
+        label: $('aLabel').value.trim(),
+        email: $('aEmail').value.trim(),
         tier: $('aTier').value,
-        billingResetDay: Number($('aDay').value) || 1,
-        coding: { status: 'ready', remainingPct: Number($('aCodingPct').value), weeklyRemainingPct: Number($('aWeekPct').value), windowHours: 5 },
-        video: { remaining: Number($('aVideoRem').value), monthlyTotal: Number($('aVideoTotal').value) },
+        billingResetDay: Number($('aDay').value) || 0,
+        lastNodeId: prev?.lastNodeId || '',
+        lastRawExcerpt: prev?.lastRawExcerpt || '',
+        coding: {
+          status: '',
+          remainingPct: Number.isFinite(rem5h) ? rem5h : -1,
+          weeklyRemainingPct: Number.isFinite(remWeek) ? remWeek : -1,
+          windowHours: prev?.coding?.windowHours || 5,
+          models: prev?.coding?.models || [],
+          source: 'manual',
+          lastSyncedAt: new Date().toISOString(),
+        },
+        video: {
+          remaining: Number.isFinite(vidRem) ? vidRem : -1,
+          monthlyTotal: Number.isFinite(vidTot) ? vidTot : 0,
+          resetDate: prev?.video?.resetDate || '',
+          source: 'manual',
+          lastSyncedAt: vidRem >= 0 ? new Date().toISOString() : prev?.video?.lastSyncedAt || '',
+        },
       },
     });
     $('accModal').classList.add('hidden');
-    toast('已保存账号');
+    toast('已保存');
     refresh(true);
   };
 
-  // Settings modal
+  function renderQQStatus(st, cfg) {
+    const badge = $('qqStatusBadge');
+    const detail = $('qqStatusDetail');
+    const state = st?.state || 'disabled';
+    badge.className = 'qq-status';
+    if (state === 'connected') {
+      badge.classList.add('ok');
+      badge.textContent = cfg?.targetOpenId ? '已连接 · 已绑定' : '已连接 · 待绑定';
+      const botName = st.botUsername ? `机器人「${st.botUsername}」` : 'WebSocket';
+      detail.textContent = cfg?.targetOpenId
+        ? `${botName}在线，可直接在 QQ 发送「额度」「刷新」。`
+        : `${botName}已上线，请现在打开手机 QQ 给机器人发送「绑定」完成自动绑定。`;
+    } else if (state === 'connecting') {
+      badge.classList.add('warn');
+      badge.textContent = '连接中';
+      detail.textContent = '正在向腾讯网关换票并建立 WebSocket 长连接...';
+    } else if (state === 'error') {
+      badge.classList.add('bad');
+      badge.textContent = '连接异常';
+      detail.textContent = st.lastError || '网关连接失败，请核对 AppID / AppSecret 或网络出口。';
+    } else {
+      badge.textContent = '未启用';
+      detail.textContent = st?.lastError || '填入 AppID 与 AppSecret 保存后自动连线；首次私聊机器人发「绑定」即可写入 OpenID。';
+    }
+  }
+
   $('btnSettings').onclick = async () => {
     try {
       const { data } = await api('/api/settings');
       const s = data.settings;
+      const qb = s.notify.qqbot || {};
       $('cBarkOn').checked = !!s.notify.bark.enabled;
       $('cBarkUrl').value = s.notify.bark.serverUrl || '';
       $('cNtfyOn').checked = !!s.notify.ntfy.enabled;
       $('cNtfyUrl').value = s.notify.ntfy.topicUrl || '';
-      $('cQqOn').checked = !!s.notify.onebot.enabled;
-      $('cQqUrl').value = s.notify.onebot.apiBaseUrl || '';
-      $('cQqType').value = s.notify.onebot.targetType || 'private';
-      $('cQqTarget').value = s.notify.onebot.targetId || '';
-      $('cQqToken').value = s.notify.onebot.accessToken || '';
-      $('cNotifyReset').checked = !!s.notify.notifyOnReset;
+      $('cQqOn').checked = !!qb.enabled;
+      $('cQqAppId').value = qb.appId || '';
+      $('cQqSecret').value = qb.appSecret || '';
+      $('cQqScene').value = qb.targetType || 'c2c';
+      $('cQqOpenId').value = qb.targetOpenId || '';
       $('cNotifyRemote').checked = !!s.notify.notifyOnRemoteDone;
-      $('cFeeds').value = (s.sentinel.feedUrls || []).join('\n');
+      renderQQStatus(data.qqbotStatus, qb);
       $('cfgModal').classList.remove('hidden');
     } catch (e) {
       toast(e.message);
     }
   };
-  $('btnCloseCfg').onclick = () => $('cfgModal').classList.add('hidden');
+
   $('cfgForm').onsubmit = async (e) => {
     e.preventDefault();
     const { data } = await api('/api/settings');
     const cur = data.settings;
     cur.notify.bark = { enabled: $('cBarkOn').checked, serverUrl: $('cBarkUrl').value.trim(), group: 'GeminiUsage' };
     cur.notify.ntfy = { enabled: $('cNtfyOn').checked, topicUrl: $('cNtfyUrl').value.trim() };
-    cur.notify.onebot = {
+    cur.notify.qqbot = {
       enabled: $('cQqOn').checked,
-      apiBaseUrl: $('cQqUrl').value.trim(),
-      accessToken: $('cQqToken').value.trim(),
-      targetType: $('cQqType').value,
-      targetId: Number($('cQqTarget').value) || 0,
+      appId: $('cQqAppId').value.trim(),
+      appSecret: $('cQqSecret').value.trim(),
+      targetType: $('cQqScene').value || 'c2c',
+      targetOpenId: $('cQqOpenId').value.trim(),
+      apiBaseUrl: cur.notify.qqbot?.apiBaseUrl || '',
     };
-    cur.notify.notifyOnReset = $('cNotifyReset').checked;
     cur.notify.notifyOnRemoteDone = $('cNotifyRemote').checked;
-    cur.sentinel.feedUrls = $('cFeeds').value.split('\n').map((x) => x.trim()).filter(Boolean);
-    await api('/api/settings', { method: 'PUT', body: cur });
+    const saved = await api('/api/settings', { method: 'PUT', body: cur });
+    renderQQStatus(saved.data.qqbotStatus, saved.data.settings.notify.qqbot);
     $('cfgModal').classList.add('hidden');
-    toast('设置已保存');
+    toast(cur.notify.qqbot.enabled ? '设置已保存，QQ 机器人正在连线' : '设置已保存');
   };
 
   $('btnTestPush').onclick = async () => {
@@ -272,16 +488,6 @@
       const res = data.results || [];
       if (!res.length) return toast('请先勾选并保存至少一个推送渠道');
       toast(res.map((r) => `${r.channel}:${r.ok ? '成功' : r.detail}`).join(' | '));
-    } catch (e) {
-      toast(e.message);
-    }
-  };
-
-  $('btnCheckSentinel').onclick = async () => {
-    try {
-      const { data } = await api('/api/sentinel/check', { method: 'POST' });
-      toast(data.status || '巡检完成');
-      refresh(true);
     } catch (e) {
       toast(e.message);
     }

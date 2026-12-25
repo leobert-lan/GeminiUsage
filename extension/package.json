@@ -1,0 +1,10 @@
+{
+  "name": "gemini-usage-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Chrome/Edge thin collector extension for GeminiUsage Hub",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}

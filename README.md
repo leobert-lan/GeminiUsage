@@ -20,6 +20,7 @@ GeminiUsage/
 │       └── gemini-usage-hub.service
 └── extension/                  # 独立 Chrome/Edge 采集节点扩展（直接“加载已解压的扩展程序”此目录）
     ├── manifest.json           # Manifest V3
+    ├── package.json            # Node 单元测试模块声明（浏览器加载时忽略）
     ├── popup.html / popup.css  # 轻量双页签弹窗（采集状态 / Jetson 接入配置）
     ├── icons/                  # 扩展图标
     ├── src/
@@ -80,5 +81,5 @@ GeminiUsage/
 cd hub; go test -v ./...
 
 # 扩展页面解析器测试
-npm test
+cd extension; npm test
 ```

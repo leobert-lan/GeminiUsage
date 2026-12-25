@@ -1,0 +1,641 @@
+// Package store provides concurrency-safe, atomic-write JSON persistence for the Jetson Hub.
+//
+// 落盘不变量：
+//   - 每次写入先写同目录临时文件再 os.Rename 覆盖，确保 Jetson 突然断电时不会损坏数据文件。
+//   - Revision 单调递增，用于 HTTP ETag / 304 缓存判断，减少 Tailscale 移动网络流量。
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"gemini-usage-hub/internal/model"
+)
+
+const (
+	NodeOnlineWindow = 3 * time.Minute
+	CommandTTL       = 10 * time.Minute
+	MaxStoredCmds    = 20
+	MaxStoredEvents  = 15
+)
+
+type Store struct {
+	mu   sync.RWMutex
+	path string
+	data model.StoreData
+}
+
+func Open(filePath string) (*Store, error) {
+	s := &Store{
+		path: filePath,
+		data: model.DefaultStoreData(time.Now()),
+	}
+
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if err := s.persistLocked(); err != nil {
+				return nil, err
+			}
+			return s, nil
+		}
+		return nil, err
+	}
+
+	var loaded model.StoreData
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return nil, fmt.Errorf("parse store json: %w", err)
+	}
+	s.data = normalizeStoreData(loaded)
+	return s, nil
+}
+
+func normalizeStoreData(d model.StoreData) model.StoreData {
+	if d.Version == 0 {
+		d.Version = model.SchemaVersion
+	}
+	if d.Revision < 1 {
+		d.Revision = 1
+	}
+	if d.Accounts == nil {
+		d.Accounts = []model.Account{}
+	}
+	if d.Nodes == nil {
+		d.Nodes = map[string]*model.CollectorNode{}
+	}
+	if d.Commands == nil {
+		d.Commands = []model.RemoteCommand{}
+	}
+	def := model.DefaultSettings()
+	if d.Settings.VeoLiteCost <= 0 {
+		d.Settings.VeoLiteCost = def.VeoLiteCost
+	}
+	if d.Settings.VeoQualityCost <= 0 {
+		d.Settings.VeoQualityCost = def.VeoQualityCost
+	}
+	if d.Settings.ExpiryWarningDays <= 0 {
+		d.Settings.ExpiryWarningDays = def.ExpiryWarningDays
+	}
+	if d.Settings.Sentinel.IntervalMinutes <= 0 {
+		d.Settings.Sentinel.IntervalMinutes = def.Sentinel.IntervalMinutes
+	}
+	if len(d.Settings.Sentinel.FeedURLs) == 0 {
+		d.Settings.Sentinel.FeedURLs = def.Sentinel.FeedURLs
+	}
+	if d.Settings.Notify.OneBot.TargetType == "" {
+		d.Settings.Notify.OneBot.TargetType = "private"
+	}
+	return d
+}
+
+func (s *Store) persistLocked() error {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	bytes, err := json.MarshalIndent(s.data, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, bytes, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}
+
+func (s *Store) bumpLocked(now time.Time) {
+	s.data.Revision++
+	s.data.UpdatedAt = now.UTC().Format(time.RFC3339)
+}
+
+// Snapshot returns a deep copy of current store data plus computed node online flags.
+func (s *Store) Snapshot(now time.Time) (model.StoreData, []model.CollectorNode) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	cp := s.data
+	cp.Accounts = append([]model.Account(nil), s.data.Accounts...)
+	cp.Commands = append([]model.RemoteCommand(nil), s.data.Commands...)
+	cp.Sentinel.RecentEvents = append([]model.ResetEvent(nil), s.data.Sentinel.RecentEvents...)
+
+	nodes := make([]model.CollectorNode, 0, len(s.data.Nodes))
+	for _, n := range s.data.Nodes {
+		nc := *n
+		if ts, err := time.Parse(time.RFC3339, nc.LastSeenAt); err == nil {
+			nc.Online = now.Sub(ts) <= NodeOnlineWindow
+		}
+		nodes = append(nodes, nc)
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Online != nodes[j].Online {
+			return nodes[i].Online
+		}
+		return nodes[i].NodeID < nodes[j].NodeID
+	})
+	return cp, nodes
+}
+
+func (s *Store) Revision() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.data.Revision
+}
+
+func (s *Store) Settings() model.Settings {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.data.Settings
+}
+
+func (s *Store) UpdateSettings(next model.Settings, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.Settings = next
+	s.data = normalizeStoreData(s.data)
+	s.bumpLocked(now)
+	return s.persistLocked()
+}
+
+func (s *Store) UpsertAccount(acc model.Account, now time.Time) (model.Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	acc.Email = strings.TrimSpace(strings.ToLower(acc.Email))
+	acc.Label = strings.TrimSpace(acc.Label)
+	if acc.Label == "" {
+		if acc.Email != "" {
+			acc.Label = strings.Split(acc.Email, "@")[0]
+		} else {
+			acc.Label = fmt.Sprintf("账号 %d", len(s.data.Accounts)+1)
+		}
+	}
+	preset := model.GetTierPreset(acc.Tier)
+	acc.Tier = preset.ID
+	if acc.BillingResetDay < 1 || acc.BillingResetDay > 31 {
+		acc.BillingResetDay = 1
+	}
+	if acc.Coding.WindowHours <= 0 {
+		acc.Coding.WindowHours = preset.DefaultCodingWindowHours
+	}
+	if acc.Coding.Status == "" {
+		acc.Coding.Status = "ready"
+	}
+	if acc.Coding.WeeklyRemainingPct == 0 && acc.Coding.Source == "" {
+		acc.Coding.WeeklyRemainingPct = -1
+	}
+
+	idx := -1
+	if acc.ID != "" {
+		for i := range s.data.Accounts {
+			if s.data.Accounts[i].ID == acc.ID {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx == -1 && acc.Email != "" {
+		for i := range s.data.Accounts {
+			if s.data.Accounts[i].Email == acc.Email {
+				idx = i
+				acc.ID = s.data.Accounts[i].ID
+				break
+			}
+		}
+	}
+	if acc.ID == "" {
+		acc.ID = fmt.Sprintf("acc_%d", now.UnixMilli())
+	}
+
+	if idx >= 0 {
+		s.data.Accounts[idx] = acc
+	} else {
+		s.data.Accounts = append(s.data.Accounts, acc)
+	}
+	s.bumpLocked(now)
+	return acc, s.persistLocked()
+}
+
+func (s *Store) DeleteAccount(id string, now time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Accounts {
+		if s.data.Accounts[i].ID == id {
+			s.data.Accounts = append(s.data.Accounts[:i], s.data.Accounts[i+1:]...)
+			s.bumpLocked(now)
+			return true, s.persistLocked()
+		}
+	}
+	return false, nil
+}
+
+func (s *Store) QuickAccountAction(id, action string, now time.Time) (*model.Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for i := range s.data.Accounts {
+		if s.data.Accounts[i].ID != id {
+			continue
+		}
+		acc := &s.data.Accounts[i]
+		nowStr := now.UTC().Format(time.RFC3339)
+		switch action {
+		case "ready":
+			acc.Coding.Status = "ready"
+			acc.Coding.RemainingPct = 100
+			acc.Coding.ResetAt = ""
+			acc.Coding.LastSyncedAt = nowStr
+		case "low":
+			acc.Coding.Status = "low"
+			acc.Coding.RemainingPct = 30
+			acc.Coding.LastUsedAt = nowStr
+			acc.Coding.LastSyncedAt = nowStr
+		case "cooldown":
+			wh := acc.Coding.WindowHours
+			if wh <= 0 {
+				wh = 5
+			}
+			acc.Coding.Status = "cooldown"
+			acc.Coding.RemainingPct = 0
+			acc.Coding.ResetAt = now.Add(time.Duration(wh) * time.Hour).UTC().Format(time.RFC3339)
+			acc.Coding.LastUsedAt = nowStr
+			acc.Coding.LastSyncedAt = nowStr
+		case "spend_lite":
+			cost := s.data.Settings.VeoLiteCost
+			if cost <= 0 {
+				cost = 10
+			}
+			acc.Video.Remaining = maxInt(0, acc.Video.Remaining-cost)
+			acc.Video.LastSyncedAt = nowStr
+		case "spend_quality":
+			cost := s.data.Settings.VeoQualityCost
+			if cost <= 0 {
+				cost = 50
+			}
+			acc.Video.Remaining = maxInt(0, acc.Video.Remaining-cost)
+			acc.Video.LastSyncedAt = nowStr
+		case "reset_video":
+			acc.Video.Remaining = acc.Video.MonthlyTotal
+			acc.Video.LastSyncedAt = nowStr
+		default:
+			return nil, fmt.Errorf("unknown quick action: %s", action)
+		}
+		cp := *acc
+		s.bumpLocked(now)
+		return &cp, s.persistLocked()
+	}
+	return nil, nil
+}
+
+// ApplyReport merges an incoming quota snapshot from any collector (Chrome Extension / Electron / CLI).
+func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Account, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	nowStr := now.UTC().Format(time.RFC3339)
+	nodeID := strings.TrimSpace(req.NodeID)
+	if nodeID == "" {
+		nodeID = "anonymous-node"
+	}
+	email := strings.TrimSpace(strings.ToLower(req.Account.Email))
+
+	// 1. Update collector node metadata
+	node, exists := s.data.Nodes[nodeID]
+	if !exists {
+		node = &model.CollectorNode{NodeID: nodeID}
+		s.data.Nodes[nodeID] = node
+	}
+	if req.NodeLabel != "" {
+		node.Label = req.NodeLabel
+	} else if node.Label == "" {
+		node.Label = nodeID
+	}
+	if req.CollectorType != "" {
+		node.CollectorType = req.CollectorType
+	} else if node.CollectorType == "" {
+		node.CollectorType = "chrome_extension"
+	}
+	if email != "" {
+		node.AccountEmail = email
+	}
+	node.LastSeenAt = nowStr
+	node.LastReportAt = nowStr
+	node.LastStatus = "ok"
+	node.LastMessage = "上报成功"
+
+	// 2. Match existing account by ID or Email
+	idx := -1
+	if req.Account.ID != "" {
+		for i := range s.data.Accounts {
+			if s.data.Accounts[i].ID == req.Account.ID {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx == -1 && email != "" {
+		for i := range s.data.Accounts {
+			if s.data.Accounts[i].Email == email {
+				idx = i
+				break
+			}
+		}
+	}
+
+	isNew := idx == -1
+	var acc model.Account
+	if isNew {
+		tier := req.Account.Tier
+		if tier == "" {
+			tier = "ai_pro"
+		}
+		preset := model.GetTierPreset(tier)
+		label := strings.TrimSpace(req.Account.Label)
+		if label == "" {
+			if email != "" {
+				label = strings.Split(email, "@")[0]
+			} else {
+				label = node.Label
+			}
+		}
+		billingDay := req.Account.BillingResetDay
+		if billingDay < 1 || billingDay > 31 {
+			billingDay = 1
+		}
+		acc = model.Account{
+			ID:              fmt.Sprintf("acc_%d", now.UnixMilli()),
+			Label:           label,
+			Email:           email,
+			Tier:            preset.ID,
+			BillingResetDay: billingDay,
+			Coding: model.CodingQuota{
+				Status:             "ready",
+				RemainingPct:       100,
+				WeeklyRemainingPct: -1,
+				WindowHours:        preset.DefaultCodingWindowHours,
+			},
+			Video: model.VideoQuota{
+				Remaining:    preset.MonthlyVideoCredits,
+				MonthlyTotal: preset.MonthlyVideoCredits,
+			},
+		}
+	} else {
+		acc = s.data.Accounts[idx]
+		if req.Account.Tier != "" {
+			acc.Tier = model.GetTierPreset(req.Account.Tier).ID
+		}
+		if req.Account.Label != "" && acc.Label == "" {
+			acc.Label = req.Account.Label
+		}
+		if req.Account.BillingResetDay >= 1 && req.Account.BillingResetDay <= 31 {
+			acc.BillingResetDay = req.Account.BillingResetDay
+		}
+	}
+
+	acc.LastNodeID = nodeID
+	if req.RawExcerpt != "" {
+		if len(req.RawExcerpt) > 1200 {
+			acc.LastRawExcerpt = req.RawExcerpt[:1200]
+		} else {
+			acc.LastRawExcerpt = req.RawExcerpt
+		}
+	}
+
+	// 3. Merge coding quota
+	if req.Coding != nil {
+		if req.Coding.WindowHours > 0 {
+			acc.Coding.WindowHours = req.Coding.WindowHours
+		}
+		if req.Coding.RemainingPct != nil {
+			rem := clampInt(*req.Coding.RemainingPct, 0, 100)
+			acc.Coding.RemainingPct = rem
+			if req.Coding.Status == "" {
+				switch {
+				case rem <= 0:
+					acc.Coding.Status = "cooldown"
+				case rem <= 35:
+					acc.Coding.Status = "low"
+				default:
+					acc.Coding.Status = "ready"
+				}
+			}
+		}
+		if req.Coding.Status != "" {
+			acc.Coding.Status = req.Coding.Status
+		}
+		if req.Coding.WeeklyRemainingPct != nil {
+			acc.Coding.WeeklyRemainingPct = clampInt(*req.Coding.WeeklyRemainingPct, -1, 100)
+		}
+		if req.Coding.CooldownMinutes != nil && *req.Coding.CooldownMinutes > 0 {
+			acc.Coding.ResetAt = now.Add(time.Duration(*req.Coding.CooldownMinutes) * time.Minute).UTC().Format(time.RFC3339)
+			if acc.Coding.RemainingPct == 0 {
+				acc.Coding.Status = "cooldown"
+			}
+		} else if req.Coding.ResetAt != "" {
+			acc.Coding.ResetAt = req.Coding.ResetAt
+		}
+		if len(req.Coding.Models) > 0 {
+			acc.Coding.Models = req.Coding.Models
+		}
+		if req.Coding.Source != "" {
+			acc.Coding.Source = req.Coding.Source
+		}
+		acc.Coding.LastSyncedAt = nowStr
+	}
+
+	// 4. Merge video quota
+	if req.Video != nil {
+		if req.Video.MonthlyTotal != nil && *req.Video.MonthlyTotal >= 0 {
+			acc.Video.MonthlyTotal = *req.Video.MonthlyTotal
+		}
+		if req.Video.Remaining != nil && *req.Video.Remaining >= 0 {
+			acc.Video.Remaining = *req.Video.Remaining
+			acc.Video.LastSyncedAt = nowStr
+		}
+		if req.Video.ResetDate != "" {
+			acc.Video.ResetDate = req.Video.ResetDate
+			if parsed, err := time.Parse("2006-01-02", req.Video.ResetDate); err == nil {
+				acc.BillingResetDay = parsed.Day()
+			}
+		}
+		if req.Video.Source != "" {
+			acc.Video.Source = req.Video.Source
+		}
+	}
+
+	if isNew {
+		s.data.Accounts = append(s.data.Accounts, acc)
+	} else {
+		s.data.Accounts[idx] = acc
+	}
+
+	// 5. Auto-ack command if commandId was supplied
+	if req.CommandID != "" {
+		s.ackCommandLocked(req.CommandID, nodeID, "done", "上报已完成")
+	}
+
+	s.bumpLocked(now)
+	return acc, isNew, s.persistLocked()
+}
+
+// EnqueueCommand queues a remote trigger command (e.g. from phone UI) for one or all nodes.
+func (s *Store) EnqueueCommand(targetNodeID, action, reason string, now time.Time) (model.RemoteCommand, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if targetNodeID == "" {
+		targetNodeID = "all"
+	}
+	if action == "" {
+		action = "refresh_now"
+	}
+
+	cmd := model.RemoteCommand{
+		ID:           fmt.Sprintf("cmd_%d", now.UnixMilli()),
+		TargetNodeID: targetNodeID,
+		Action:       action,
+		Reason:       reason,
+		CreatedAt:    now.UTC().Format(time.RFC3339),
+		ExpiresAt:    now.Add(CommandTTL).UTC().Format(time.RFC3339),
+		AckedBy:      map[string]string{},
+	}
+
+	s.data.Commands = append([]model.RemoteCommand{cmd}, s.data.Commands...)
+	if len(s.data.Commands) > MaxStoredCmds {
+		s.data.Commands = s.data.Commands[:MaxStoredCmds]
+	}
+	s.bumpLocked(now)
+	return cmd, s.persistLocked()
+}
+
+// PollCommand updates node heartbeat and returns the newest un-acked unexpired command for this node.
+func (s *Store) PollCommand(nodeID, label, collectorType, email string, now time.Time) *model.RemoteCommand {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	nowStr := now.UTC().Format(time.RFC3339)
+	node, exists := s.data.Nodes[nodeID]
+	if !exists {
+		node = &model.CollectorNode{NodeID: nodeID}
+		s.data.Nodes[nodeID] = node
+	}
+	if label != "" {
+		node.Label = label
+	} else if node.Label == "" {
+		node.Label = nodeID
+	}
+	if collectorType != "" {
+		node.CollectorType = collectorType
+	} else if node.CollectorType == "" {
+		node.CollectorType = "chrome_extension"
+	}
+	if email != "" {
+		node.AccountEmail = strings.TrimSpace(strings.ToLower(email))
+	}
+	node.LastSeenAt = nowStr
+
+	for i := range s.data.Commands {
+		cmd := &s.data.Commands[i]
+		if exp, err := time.Parse(time.RFC3339, cmd.ExpiresAt); err == nil && now.After(exp) {
+			continue
+		}
+		if cmd.TargetNodeID != "all" && cmd.TargetNodeID != nodeID {
+			continue
+		}
+		if _, done := cmd.AckedBy[nodeID]; done {
+			continue
+		}
+		node.PendingCommandID = cmd.ID
+		cp := *cmd
+		return &cp
+	}
+
+	node.PendingCommandID = ""
+	return nil
+}
+
+func (s *Store) AckCommand(commandID, nodeID, status, message string, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ackCommandLocked(commandID, nodeID, status, message)
+	s.bumpLocked(now)
+	return s.persistLocked()
+}
+
+func (s *Store) ackCommandLocked(commandID, nodeID, status, message string) {
+	for i := range s.data.Commands {
+		if s.data.Commands[i].ID == commandID {
+			if s.data.Commands[i].AckedBy == nil {
+				s.data.Commands[i].AckedBy = map[string]string{}
+			}
+			s.data.Commands[i].AckedBy[nodeID] = status
+			break
+		}
+	}
+	if node, ok := s.data.Nodes[nodeID]; ok {
+		if node.PendingCommandID == commandID {
+			node.PendingCommandID = ""
+		}
+		if status != "" {
+			node.LastStatus = status
+		}
+		if message != "" {
+			node.LastMessage = message
+		}
+	}
+}
+
+// RecordSentinelCheck saves newly discovered quota-reset events and returns only brand-new events.
+func (s *Store) RecordSentinelCheck(status, holidayAlert string, discovered []model.ResetEvent, now time.Time) ([]model.ResetEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing := make(map[string]bool, len(s.data.Sentinel.RecentEvents))
+	for _, ev := range s.data.Sentinel.RecentEvents {
+		existing[ev.ID] = true
+	}
+
+	fresh := make([]model.ResetEvent, 0)
+	for _, ev := range discovered {
+		if !existing[ev.ID] {
+			existing[ev.ID] = true
+			fresh = append(fresh, ev)
+		}
+	}
+
+	s.data.Sentinel.LastCheckAt = now.UTC().Format(time.RFC3339)
+	s.data.Sentinel.LastStatus = status
+	s.data.Sentinel.HolidayAlert = holidayAlert
+	if len(fresh) > 0 {
+		s.data.Sentinel.RecentEvents = append(fresh, s.data.Sentinel.RecentEvents...)
+		if len(s.data.Sentinel.RecentEvents) > MaxStoredEvents {
+			s.data.Sentinel.RecentEvents = s.data.Sentinel.RecentEvents[:MaxStoredEvents]
+		}
+		s.bumpLocked(now)
+	}
+	return fresh, s.persistLocked()
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

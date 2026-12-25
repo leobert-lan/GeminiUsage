@@ -1,0 +1,16 @@
+[Unit]
+Description=GeminiUsage Multi-Account Quota Hub (Jetson Orin Nano)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/gemini-usage-hub
+ExecStart=/opt/gemini-usage-hub/gemini-usage-hub-linux-arm64 -addr 0.0.0.0:8787 -data /opt/gemini-usage-hub/data/hub-state.json
+# 如需启用访问密钥，请取消下面注释并修改密钥
+# Environment=HUB_TOKEN=change-me-secret
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

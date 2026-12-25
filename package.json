@@ -1,0 +1,10 @@
+{
+  "name": "gemini-usage-hub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Google AI One multi-account quota Hub (Go/Jetson) + thin Chrome/Edge Collector Extension",
+  "scripts": {
+    "test": "node --test extension/tests/*.test.mjs"
+  }
+}

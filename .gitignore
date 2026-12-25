@@ -1,0 +1,13 @@
+# Build outputs & runtime state (keep Git history clean)
+hub/dist/
+hub/data/
+*.exe
+*.log
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+node_modules/

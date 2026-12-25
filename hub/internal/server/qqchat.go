@@ -58,6 +58,28 @@ func (s *Server) QQBotStatus() qqbot.RuntimeStatus {
 	return s.QQBot.Status()
 }
 
+// SyncQQBotMenu pushes the default C2C persistent bottom menu (PUT /v2/menu).
+func (s *Server) SyncQQBotMenu(ctx context.Context) error {
+	cfg := s.Store.Settings().Notify.QQBot
+	if strings.TrimSpace(cfg.AppID) == "" || strings.TrimSpace(cfg.AppSecret) == "" {
+		return fmt.Errorf("请先保存 QQ 机器人的 AppID 与 AppSecret")
+	}
+	if s.Notifier == nil || s.Notifier.QQBot == nil {
+		return fmt.Errorf("QQBot 客户端未初始化")
+	}
+	err := s.Notifier.QQBot.SetC2CMenu(ctx, cfg.APIBaseURL, cfg.AppID, cfg.AppSecret, qqbot.DefaultC2CMenuItems())
+	if err != nil {
+		if s.QQBot != nil {
+			s.QQBot.SetMenuStatus("同步失败：" + err.Error())
+		}
+		return err
+	}
+	if s.QQBot != nil {
+		s.QQBot.SetMenuStatus("已同步（查额度 / 实时刷新 / 更多）")
+	}
+	return nil
+}
+
 // HandleQQBotMessage processes inbound C2C / Group @mention events from Tencent's gateway.
 func (s *Server) HandleQQBotMessage(ctx context.Context, msg qqbot.InboundMessage) {
 	cfg := s.Store.Settings().Notify.QQBot
@@ -76,12 +98,15 @@ func (s *Server) HandleQQBotMessage(ctx context.Context, msg qqbot.InboundMessag
 			bound, err := s.Store.BindQQBotTarget(msg.Scene, msg.OpenID, s.Now())
 			if err != nil {
 				log.Printf("[qqbot] bind target failed: %v", err)
-				s.replyQQ(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, "绑定失败：保存总端配置出错，请查看总端日志。")
+				s.replyQQText(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, "绑定失败：保存总端配置出错，请查看总端日志。")
 				return
 			}
 			if bound {
-				s.replyQQ(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
-					"绑定成功！已将当前会话设为 GeminiUsage 专属通道。\n发送「额度」查看当前快照，发送「刷新」唤醒电脑实时采集，发送「帮助」查看指令。")
+				s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
+					"### 绑定成功\n\n> 已将当前会话设为 **GeminiUsage** 专属控制台。\n\n直接使用下方按钮或底部菜单即可操作。",
+					"绑定成功！已将当前会话设为 GeminiUsage 专属控制台。\n发送「额度」查快照，「刷新」唤醒本机采集，「节点」看在线浏览器，「帮助」看指令。",
+					true,
+				)
 				return
 			}
 			// Another message won the race; re-check ownership below.
@@ -89,7 +114,7 @@ func (s *Server) HandleQQBotMessage(ctx context.Context, msg qqbot.InboundMessag
 			boundOpenID = strings.TrimSpace(cfg.TargetOpenID)
 			boundScene = qqbot.NormalizeScene(cfg.TargetType)
 		} else {
-			s.replyQQ(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
+			s.replyQQText(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
 				"尚未绑定主人会话。请发送「绑定」将当前会话设为 GeminiUsage 专属通道（也可在总端设置页填入 OpenID）。")
 			return
 		}
@@ -103,23 +128,36 @@ func (s *Server) HandleQQBotMessage(ctx context.Context, msg qqbot.InboundMessag
 	// 3. Authorized ChatOps command dispatch.
 	switch {
 	case isBindCommand(cmdText):
-		s.replyQQ(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
-			"当前会话已完成绑定。\n发送「额度」查余额，发送「刷新」唤醒电脑实时采集，发送「帮助」查看指令。")
+		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
+			"### 已绑定专属会话\n\n> 当前会话已完成主人绑定，直接点击下方操作按钮即可查账。",
+			"当前会话已完成绑定。可发送「额度」「刷新」「节点」或「帮助」。",
+			true,
+		)
 
 	case isHelpCommand(cmdText):
-		s.replyQQ(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
-			"GeminiUsage 指令列表：\n· 额度 — 查看当前最优账号与双额度快照\n· 刷新 — 唤醒在线电脑实时采集并回传\n· 帮助 — 查看本指令说明")
+		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
+			"### GeminiUsage 指令控制台\n\n- **额度**：查看最优账号推荐与双额度看板\n- **刷新**：实时唤醒本机 Chrome 采集并回传最新卡片\n- **节点**：查看各 Chrome Profile 在线与最近上报状态\n- **帮助**：查看本说明",
+			"GeminiUsage 指令列表：\n· 额度 — 查看最优账号与双额度快照\n· 刷新 — 实时唤醒本机采集并回传\n· 节点 — 查看各 Chrome Profile 在线状态\n· 帮助 — 查看本指令说明",
+			true,
+		)
+
+	case isNodesCommand(cmdText):
+		md, plain := s.formatQQNodesCard(s.Now())
+		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, md, plain, true)
 
 	case isRefreshCommand(cmdText):
 		s.handleQQRefreshCommand(ctx, cfg, msg)
 
 	case isQuotaCommand(cmdText) || cmdText == "":
-		summary := s.formatQQQuotaSummary(s.Now())
-		s.replyQQ(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, summary)
+		md, plain := s.formatQQQuotaCard(s.Now(), "")
+		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, md, plain, true)
 
 	default:
-		s.replyQQ(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
-			"未识别指令。可发送「额度」「刷新」或「帮助」。")
+		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
+			"### 未识别指令\n\n请直接点击下方快捷按钮，或发送「额度」「刷新」「节点」「帮助」。",
+			"未识别指令。可发送「额度」「刷新」「节点」或「帮助」。",
+			true,
+		)
 	}
 }
 
@@ -128,21 +166,26 @@ func (s *Server) handleQQRefreshCommand(ctx context.Context, cfg model.QQBotConf
 	_, nodes := s.Store.Snapshot(now)
 	online := countOnline(nodes)
 	if online == 0 {
-		body := s.formatQQQuotaSummary(now) + "\n\n提示：当前无在线采集节点，以上为最近缓存快照。"
-		s.replyQQ(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, body)
+		md, plain := s.formatQQQuotaCard(now, "当前无在线采集节点（缓存快照）")
+		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, md, plain+"\n\n提示：请确认本机 Chrome Profile 窗口已打开且扩展开关已开启。", true)
 		return
 	}
 
 	cmd, err := s.Store.EnqueueCommand("all", "refresh_now", "qq_bot", now)
 	if err != nil {
-		s.replyQQ(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, "下发采集指令失败，请稍后重试。")
+		s.replyQQText(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, "下发采集指令失败，请稍后重试。")
 		return
 	}
 
+	wokeLive := s.BroadcastCommand(cmd)
 	s.registerQQRefreshWaiter(cmd.ID, msg, online)
-	log.Printf("[qqbot] refresh queued: cmd=%s expectedNodes=%d", cmd.ID, online)
-	s.replyQQ(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
-		fmt.Sprintf("已向 %d 个在线节点下发实时采集指令，等待电脑回报中（约 1–2 分钟内返回最新结果）...", online))
+	log.Printf("[qqbot] refresh queued: cmd=%s expectedNodes=%d wokeLiveSSE=%d", cmd.ID, online, wokeLive)
+
+	ackText := fmt.Sprintf("已向 %d 个在线节点下发采集指令，等待回报中（约 1 分钟内返回）...", online)
+	if wokeLive > 0 {
+		ackText = fmt.Sprintf("已实时唤醒 %d 个本机 Chrome 节点开始采集，通常 10–25 秒内返回最新看板...", wokeLive)
+	}
+	s.replyQQText(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, ackText)
 }
 
 func (s *Server) registerQQRefreshWaiter(commandID string, msg qqbot.InboundMessage, expectedNodes int) {
@@ -223,13 +266,14 @@ func (s *Server) registerQQRefreshWaiter(commandID string, msg qqbot.InboundMess
 			return
 		}
 
-		prefix := "实时采集已完成：\n"
+		banner := "实时采集已完成"
 		if timedOut && reportedCount == 0 {
-			prefix = "等待电脑节点回报超时，返回当前缓存快照：\n"
+			banner = "等待采集回报超时（以下为缓存快照）"
 		}
 		replyCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
-		s.replyQQ(replyCtx, cfg, w.scene, w.openID, w.msgID, w.nextSeq, prefix+s.formatQQQuotaSummary(s.Now()))
+		md, plain := s.formatQQQuotaCard(s.Now(), banner)
+		s.replyQQCard(replyCtx, cfg, w.scene, w.openID, w.msgID, w.nextSeq, md, banner+"：\n"+plain, true)
 	}()
 }
 
@@ -256,7 +300,7 @@ func (s *Server) notifyQQRefreshReport(commandID, nodeID string) bool {
 	return ok
 }
 
-func (s *Server) replyQQ(ctx context.Context, cfg model.QQBotConfig, scene, openID, msgID string, msgSeq int, text string) {
+func (s *Server) replyQQText(ctx context.Context, cfg model.QQBotConfig, scene, openID, msgID string, msgSeq int, text string) {
 	if s.Notifier == nil || s.Notifier.QQBot == nil {
 		return
 	}
@@ -273,11 +317,61 @@ func (s *Server) replyQQ(ctx context.Context, cfg model.QQBotConfig, scene, open
 		MsgSeq:     msgSeq,
 	})
 	if err != nil {
-		log.Printf("[qqbot] reply failed (scene=%s, seq=%d): %v", scene, msgSeq, err)
+		log.Printf("[qqbot] text reply failed (scene=%s, seq=%d): %v", scene, msgSeq, err)
 	}
 }
 
-func (s *Server) formatQQQuotaSummary(now time.Time) string {
+func (s *Server) replyQQCard(
+	ctx context.Context,
+	cfg model.QQBotConfig,
+	scene, openID, msgID string,
+	msgSeq int,
+	markdownBody string,
+	plainFallback string,
+	withActions bool,
+) {
+	if s.Notifier == nil || s.Notifier.QQBot == nil {
+		return
+	}
+	replyCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	var kb *qqbot.KeyboardPayload
+	mdWithCmds := markdownBody
+	if withActions {
+		kb = qqbot.DefaultActionKeyboard()
+		if qqbot.NormalizeScene(scene) == qqbot.SceneC2C {
+			mdWithCmds = markdownBody + "\n\n---\n\n快捷操作：" +
+				qqbot.CmdEnterTag("额度") + " " +
+				qqbot.CmdEnterTag("刷新") + " " +
+				qqbot.CmdEnterTag("节点")
+		}
+	}
+
+	res, err := s.Notifier.QQBot.SendRichMessage(replyCtx, qqbot.RichMessageOptions{
+		APIBaseURL:          cfg.APIBaseURL,
+		AppID:               cfg.AppID,
+		AppSecret:           cfg.AppSecret,
+		Scene:               scene,
+		OpenID:              openID,
+		Markdown:            markdownBody,
+		MarkdownWithCmdTags: mdWithCmds,
+		PlainFallback:       plainFallback,
+		Keyboard:            kb,
+		MsgID:               msgID,
+		MsgSeq:              msgSeq,
+	})
+	if err != nil {
+		log.Printf("[qqbot] rich reply failed (scene=%s, seq=%d): %v", scene, msgSeq, err)
+		return
+	}
+	if s.QQBot != nil {
+		s.QQBot.SetRichMode(res.Mode)
+	}
+	log.Printf("[qqbot] reply delivered (mode=%s, scene=%s, seq=%d)", res.Mode, scene, msgSeq)
+}
+
+func (s *Server) formatQQQuotaCard(now time.Time, banner string) (md string, plain string) {
 	data, nodes := s.Store.Snapshot(now)
 	holidayAlert := ""
 	if data.Settings.Sentinel.Enabled {
@@ -287,12 +381,26 @@ func (s *Server) formatQQQuotaSummary(now time.Time) string {
 		}
 	}
 	plan := advisor.BuildPlan(data.Accounts, now, data.Settings, holidayAlert)
+	clockStr := now.Local().Format("15:04")
+	onlineCnt := countOnline(nodes)
 
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("GeminiUsage 额度快照 (%s)\n", now.Local().Format("15:04")))
+	var mdB strings.Builder
+	var plB strings.Builder
+
+	title := fmt.Sprintf("GeminiUsage 额度看板 · %s", clockStr)
+	if banner != "" {
+		title = fmt.Sprintf("%s · %s", banner, clockStr)
+	}
+	mdB.WriteString("### " + title + "\n\n")
+	plB.WriteString(title + "\n")
 
 	if bc := plan.CodingPlan.Recommended; bc != nil {
-		sb.WriteString(fmt.Sprintf("编程首选：%s（5H %s / 周池 %s）\n",
+		mdB.WriteString(fmt.Sprintf("> **编程首选**：**%s**（5H `%s` · 周池 `%s`）\n",
+			bc.Account.Label,
+			formatPct(bc.Coding.RemainingPct),
+			formatPct(bc.Coding.WeeklyRemainingPct),
+		))
+		plB.WriteString(fmt.Sprintf("编程首选：%s（5H %s / 周池 %s）\n",
 			bc.Account.Label,
 			formatPct(bc.Coding.RemainingPct),
 			formatPct(bc.Coding.WeeklyRemainingPct),
@@ -303,47 +411,92 @@ func (s *Server) formatQQQuotaSummary(now time.Time) string {
 			wait = nr.Coding.WeeklyCooldownText
 		}
 		if wait != "" {
-			sb.WriteString(fmt.Sprintf("编程状态：全部冷却中，最快「%s」约 %s 后恢复\n", nr.Account.Label, wait))
+			mdB.WriteString(fmt.Sprintf("> **编程状态**：全部冷却中，最快 **%s**（%s 后恢复）\n", nr.Account.Label, wait))
+			plB.WriteString(fmt.Sprintf("编程状态：全部冷却中，最快「%s」约 %s 后恢复\n", nr.Account.Label, wait))
 		} else {
-			sb.WriteString("编程状态：全部冷却中\n")
+			mdB.WriteString("> **编程状态**：全部冷却中\n")
+			plB.WriteString("编程状态：全部冷却中\n")
 		}
 	} else {
-		sb.WriteString("编程状态：暂无已采集账号额度\n")
+		mdB.WriteString("> **编程状态**：暂无已采集账号额度\n")
+		plB.WriteString("编程状态：暂无已采集账号额度\n")
 	}
 
-	sb.WriteString(fmt.Sprintf("在线节点：%d / %d", countOnline(nodes), len(nodes)))
+	mdB.WriteString(fmt.Sprintf("> **在线采集节点**：`%d / %d` 台\n", onlineCnt, len(nodes)))
+	plB.WriteString(fmt.Sprintf("在线节点：%d / %d", onlineCnt, len(nodes)))
 
 	ranked := plan.CodingPlan.Ranking
 	if len(ranked) == 0 {
-		sb.WriteString("\n\n尚无账号快照，请在电脑 Chrome 扩展上报数据。")
-		return sb.String()
+		mdB.WriteString("\n尚无账号快照，请在 Chrome 扩展中执行一次采集。")
+		plB.WriteString("\n\n尚无账号快照，请在 Chrome 扩展中执行一次采集。")
+		return mdB.String(), plB.String()
 	}
 
-	sb.WriteString("\n")
+	mdB.WriteString("\n---\n")
+	plB.WriteString("\n")
 	for i, item := range ranked {
-		sb.WriteString(fmt.Sprintf("\n%d. %s [%s]", i+1, item.Account.Label, item.Preset.ShortName))
-		line := fmt.Sprintf("\n   5H %s", formatPct(item.Coding.RemainingPct))
+		mdB.WriteString(fmt.Sprintf("\n**%d. %s** · %s\n", i+1, item.Account.Label, item.Preset.ShortName))
+		plB.WriteString(fmt.Sprintf("\n%d. %s [%s]", i+1, item.Account.Label, item.Preset.ShortName))
+
+		s5h := formatPct(item.Coding.RemainingPct)
 		if item.Coding.CooldownText != "" {
-			line += fmt.Sprintf("(%s重置)", item.Coding.CooldownText)
+			s5h += fmt.Sprintf("（%s重置）", item.Coding.CooldownText)
 		}
-		line += fmt.Sprintf(" | 周池 %s", formatPct(item.Coding.WeeklyRemainingPct))
+		sw := formatPct(item.Coding.WeeklyRemainingPct)
 		if item.Coding.WeeklyCooldownText != "" {
-			line += fmt.Sprintf("(%s)", item.Coding.WeeklyCooldownText)
+			sw += fmt.Sprintf("（%s）", item.Coding.WeeklyCooldownText)
 		}
-		sb.WriteString(line)
+		mdB.WriteString(fmt.Sprintf("- 5H 额度：**%s**\n- 周总额度：**%s**\n", s5h, sw))
+		plB.WriteString(fmt.Sprintf("\n   5H %s | 周池 %s", s5h, sw))
 
 		if item.Video.Known {
-			vid := fmt.Sprintf("\n   AI积分 %d", item.Video.Remaining)
+			vid := fmt.Sprintf("%d", item.Video.Remaining)
 			if item.Video.MonthlyTotal > 0 {
-				vid += fmt.Sprintf("/%d", item.Video.MonthlyTotal)
+				vid += fmt.Sprintf(" / %d", item.Video.MonthlyTotal)
 			}
 			if item.Video.DaysLeft > 0 {
-				vid += fmt.Sprintf(" (%d天清零)", item.Video.DaysLeft)
+				vid += fmt.Sprintf("（%d天清零）", item.Video.DaysLeft)
 			}
-			sb.WriteString(vid)
+			mdB.WriteString(fmt.Sprintf("- AI 点数：**%s**\n", vid))
+			plB.WriteString(fmt.Sprintf("\n   AI点数 %s", vid))
 		}
 	}
-	return sb.String()
+	return strings.TrimSpace(mdB.String()), strings.TrimSpace(plB.String())
+}
+
+func (s *Server) formatQQNodesCard(now time.Time) (md string, plain string) {
+	_, nodes := s.Store.Snapshot(now)
+	online := countOnline(nodes)
+
+	var mdB strings.Builder
+	var plB strings.Builder
+	mdB.WriteString(fmt.Sprintf("### 采集节点状态 · %s\n\n> 当前在线：**%d / %d** 台\n", now.Local().Format("15:04"), online, len(nodes)))
+	plB.WriteString(fmt.Sprintf("采集节点状态 (%s)：在线 %d / %d 台", now.Local().Format("15:04"), online, len(nodes)))
+
+	if len(nodes) == 0 {
+		mdB.WriteString("\n尚未接入任何 Chrome 扩展节点。")
+		plB.WriteString("\n尚未接入任何 Chrome 扩展节点。")
+		return mdB.String(), plB.String()
+	}
+
+	mdB.WriteString("\n---\n")
+	for _, n := range nodes {
+		state := "离线"
+		if n.Online {
+			state = "在线"
+		}
+		name := n.Label
+		if name == "" {
+			name = n.NodeID
+		}
+		email := n.AccountEmail
+		if email == "" {
+			email = "自动识别"
+		}
+		mdB.WriteString(fmt.Sprintf("\n- **%s**（%s）· %s", name, state, email))
+		plB.WriteString(fmt.Sprintf("\n· %s [%s] %s", name, state, email))
+	}
+	return strings.TrimSpace(mdB.String()), strings.TrimSpace(plB.String())
 }
 
 func formatPct(v int) string {
@@ -355,7 +508,6 @@ func formatPct(v int) string {
 
 func normalizeQQCommand(raw string) string {
 	s := strings.TrimSpace(raw)
-	// Strip optional leading slash or group mention leftovers.
 	s = strings.TrimLeft(s, "/")
 	return strings.ToLower(strings.TrimSpace(s))
 }
@@ -368,8 +520,12 @@ func isHelpCommand(cmd string) bool {
 	return cmd == "帮助" || cmd == "help" || cmd == "?" || cmd == "？" || cmd == "指令"
 }
 
+func isNodesCommand(cmd string) bool {
+	return cmd == "节点" || cmd == "nodes" || cmd == "节点状态"
+}
+
 func isRefreshCommand(cmd string) bool {
-	return cmd == "刷新" || cmd == "采集" || cmd == "refresh" || cmd == "同步"
+	return cmd == "刷新" || cmd == "采集" || cmd == "实时刷新" || cmd == "refresh" || cmd == "同步"
 }
 
 func isQuotaCommand(cmd string) bool {

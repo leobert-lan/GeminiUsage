@@ -422,9 +422,18 @@
       badge.classList.add('ok');
       badge.textContent = cfg?.targetOpenId ? '已连接 · 已绑定' : '已连接 · 待绑定';
       const botName = st.botUsername ? `机器人「${st.botUsername}」` : 'WebSocket';
-      detail.textContent = cfg?.targetOpenId
-        ? `${botName}在线，可直接在 QQ 发送「额度」「刷新」。`
-        : `${botName}已上线，请现在打开手机 QQ 给机器人发送「绑定」完成自动绑定。`;
+      const modeMap = {
+        'markdown+keyboard': 'Markdown + 底部按钮',
+        markdown: 'Markdown 卡片 + 快捷指令',
+        text: '纯文本',
+      };
+      const extras = [];
+      if (st.richMode) extras.push(`消息形态：${modeMap[st.richMode] || st.richMode}`);
+      if (st.menuStatus) extras.push(`底部菜单：${st.menuStatus}`);
+      const suffix = extras.length ? ` ｜ ${extras.join(' · ')}` : '';
+      detail.textContent = (cfg?.targetOpenId
+        ? `${botName}在线，可直接在 QQ 发送或点击「额度」「刷新」「节点」。`
+        : `${botName}已上线，请现在打开手机 QQ 给机器人发送「绑定」完成自动绑定。`) + suffix;
     } else if (state === 'connecting') {
       badge.classList.add('warn');
       badge.textContent = '连接中';
@@ -490,6 +499,21 @@
       toast(res.map((r) => `${r.channel}:${r.ok ? '成功' : r.detail}`).join(' | '));
     } catch (e) {
       toast(e.message);
+    }
+  };
+
+  $('btnSyncMenu').onclick = async () => {
+    const btn = $('btnSyncMenu');
+    btn.disabled = true;
+    try {
+      const { data } = await api('/api/qqbot/menu', { method: 'POST' });
+      const curSettings = await api('/api/settings');
+      renderQQStatus(data.qqbotStatus || curSettings.data.qqbotStatus, curSettings.data.settings.notify.qqbot);
+      toast(data.ok ? '已同步 QQ 单聊底部菜单（请重进聊天窗查看）' : `菜单同步未生效：${data.error}`);
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      btn.disabled = false;
     }
   };
 

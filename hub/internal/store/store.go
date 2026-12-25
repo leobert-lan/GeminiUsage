@@ -610,6 +610,36 @@ func (s *Store) EnqueueCommand(targetNodeID, action, reason string, now time.Tim
 	return cmd, s.persistLocked()
 }
 
+// TouchNode refreshes a collector node's LastSeenAt heartbeat (used by SSE stream keepalive).
+func (s *Store) TouchNode(nodeID, label, collectorType, email string, now time.Time) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	node, exists := s.data.Nodes[nodeID]
+	if !exists {
+		node = &model.CollectorNode{NodeID: nodeID}
+		s.data.Nodes[nodeID] = node
+	}
+	if label != "" {
+		node.Label = label
+	} else if node.Label == "" {
+		node.Label = nodeID
+	}
+	if collectorType != "" {
+		node.CollectorType = collectorType
+	} else if node.CollectorType == "" {
+		node.CollectorType = "chrome_extension"
+	}
+	if email != "" {
+		node.AccountEmail = strings.TrimSpace(strings.ToLower(email))
+	}
+	node.LastSeenAt = now.UTC().Format(time.RFC3339)
+}
+
 // PollCommand updates node heartbeat and returns the newest un-acked unexpired command for this node.
 func (s *Store) PollCommand(nodeID, label, collectorType, email string, now time.Time) *model.RemoteCommand {
 	s.mu.Lock()

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -147,28 +148,52 @@ func TestServer_EndToEndRemoteTriggerReportAndETagCache(t *testing.T) {
 
 func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 	type sentReply struct {
-		OpenID  string
-		Content string
-		MsgID   string
-		MsgSeq  int
+		OpenID      string
+		MsgType     int
+		Content     string
+		HasKeyboard bool
+		MsgID       string
+		MsgSeq      int
 	}
 	var mu sync.Mutex
 	var replies []sentReply
+	var menuPutCount int
 	replyCh := make(chan sentReply, 10)
 
 	qqAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/app/getAppAccessToken":
 			_, _ = w.Write([]byte(`{"access_token":"chat-tok","expires_in":7200}`))
+		case r.URL.Path == "/v2/menu" && r.Method == http.MethodPut:
+			mu.Lock()
+			menuPutCount++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
 		case strings.HasPrefix(r.URL.Path, "/v2/users/") && strings.HasSuffix(r.URL.Path, "/messages"):
 			openID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v2/users/"), "/messages")
 			var body struct {
-				Content string `json:"content"`
-				MsgID   string `json:"msg_id"`
-				MsgSeq  int    `json:"msg_seq"`
+				MsgType  int    `json:"msg_type"`
+				Content  string `json:"content"`
+				Markdown *struct {
+					Content string `json:"content"`
+				} `json:"markdown"`
+				Keyboard *qqbot.KeyboardPayload `json:"keyboard"`
+				MsgID    string                 `json:"msg_id"`
+				MsgSeq   int                    `json:"msg_seq"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			rec := sentReply{OpenID: openID, Content: body.Content, MsgID: body.MsgID, MsgSeq: body.MsgSeq}
+			text := body.Content
+			if body.MsgType == 2 && body.Markdown != nil {
+				text = body.Markdown.Content
+			}
+			rec := sentReply{
+				OpenID:      openID,
+				MsgType:     body.MsgType,
+				Content:     text,
+				HasKeyboard: body.Keyboard != nil,
+				MsgID:       body.MsgID,
+				MsgSeq:      body.MsgSeq,
+			}
 			mu.Lock()
 			replies = append(replies, rec)
 			mu.Unlock()
@@ -210,6 +235,13 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 		t.Fatalf("update settings: %v", err)
 	}
 
+	// Verify C2C bottom menu sync endpoint.
+	menuRec := httptest.NewRecorder()
+	srv.ServeHTTP(menuRec, httptest.NewRequest(http.MethodPost, "/api/qqbot/menu", nil))
+	if menuRec.Code != http.StatusOK || !strings.Contains(menuRec.Body.String(), `"ok":true`) {
+		t.Fatalf("sync menu failed: %d %s", menuRec.Code, menuRec.Body.String())
+	}
+
 	// 1. Unbound user sends "额度" -> prompted to bind first.
 	srv.HandleQQBotMessage(context.Background(), qqbot.InboundMessage{
 		Scene:   qqbot.SceneC2C,
@@ -222,7 +254,7 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 		t.Fatalf("expected bind prompt, got %+v", r1)
 	}
 
-	// 2. Owner sends "绑定" -> atomically persisted as TargetOpenID.
+	// 2. Owner sends "绑定" -> atomically persisted as TargetOpenID with rich Markdown card.
 	srv.HandleQQBotMessage(context.Background(), qqbot.InboundMessage{
 		Scene:   qqbot.SceneC2C,
 		OpenID:  "OWNER_OPENID",
@@ -230,8 +262,8 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 		Content: "绑定",
 	})
 	r2 := <-replyCh
-	if !strings.Contains(r2.Content, "绑定成功") {
-		t.Fatalf("expected bind success, got %+v", r2)
+	if r2.MsgType != 2 || !r2.HasKeyboard || !strings.Contains(r2.Content, "绑定成功") {
+		t.Fatalf("expected rich bind success card, got %+v", r2)
 	}
 	if got := st.Settings().Notify.QQBot.TargetOpenID; got != "OWNER_OPENID" {
 		t.Fatalf("expected TargetOpenID persisted, got %q", got)
@@ -250,8 +282,64 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 	case <-time.After(60 * time.Millisecond):
 	}
 
-	// 4. Bring one collector node online, then owner sends "刷新".
-	st.PollCommand("pc-1", "办公电脑", "chrome_extension", "alice@gmail.com", fixedNow)
+	// 4. Bring one collector node online via SSE stream and verify "节点" + instant "刷新" wake-up.
+	liveSrv := httptest.NewServer(srv)
+	defer liveSrv.Close()
+
+	streamCtx, cancelStream := context.WithCancel(context.Background())
+	defer cancelStream()
+	streamReq, _ := http.NewRequestWithContext(streamCtx, http.MethodGet, liveSrv.URL+"/api/events/stream?nodeId=pc-1&label=PC-主号", nil)
+	streamResp, err := http.DefaultClient.Do(streamReq)
+	if err != nil {
+		t.Fatalf("open sse stream: %v", err)
+	}
+	defer streamResp.Body.Close()
+
+	sseCmdCh := make(chan model.RemoteCommand, 2)
+	sseConnectedCh := make(chan struct{}, 1)
+	go func() {
+		scanner := bufio.NewScanner(streamResp.Body)
+		var curEvent string
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "event:") {
+				curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			} else if strings.HasPrefix(line, "data:") {
+				data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				if curEvent == "connected" {
+					select {
+					case sseConnectedCh <- struct{}{}:
+					default:
+					}
+				} else if curEvent == "command" {
+					var cmd model.RemoteCommand
+					if json.Unmarshal([]byte(data), &cmd) == nil {
+						sseCmdCh <- cmd
+					}
+				}
+			}
+		}
+	}()
+
+	select {
+	case <-sseConnectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for SSE connected event")
+	}
+
+	// Verify "节点" command renders online Chrome node card.
+	srv.HandleQQBotMessage(context.Background(), qqbot.InboundMessage{
+		Scene:   qqbot.SceneC2C,
+		OpenID:  "OWNER_OPENID",
+		MsgID:   "m-nodes",
+		Content: "节点",
+	})
+	rNodes := <-replyCh
+	if rNodes.MsgType != 2 || !strings.Contains(rNodes.Content, "PC-主号") || !strings.Contains(rNodes.Content, "在线") {
+		t.Fatalf("expected nodes card with online PC-主号, got %+v", rNodes)
+	}
+
+	// Owner sends "刷新" -> SSE collector receives command immediately (<200ms)!
 	srv.HandleQQBotMessage(context.Background(), qqbot.InboundMessage{
 		Scene:   qqbot.SceneC2C,
 		OpenID:  "OWNER_OPENID",
@@ -259,15 +347,20 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 		Content: "刷新",
 	})
 	rAck := <-replyCh
-	if rAck.MsgID != "m-4" || rAck.MsgSeq != 1 || !strings.Contains(rAck.Content, "下发实时采集指令") {
-		t.Fatalf("expected immediate ack with seq=1, got %+v", rAck)
+	if rAck.MsgID != "m-4" || rAck.MsgSeq != 1 || !strings.Contains(rAck.Content, "实时唤醒") {
+		t.Fatalf("expected instant SSE wake ack with seq=1, got %+v", rAck)
 	}
 
-	// Collector polls command and posts fresh quota report via HTTP.
-	cmd := st.PollCommand("pc-1", "办公电脑", "chrome_extension", "alice@gmail.com", fixedNow)
-	if cmd == nil {
-		t.Fatalf("expected enqueued refresh_now command")
+	var pushedCmd model.RemoteCommand
+	select {
+	case pushedCmd = <-sseCmdCh:
+		if pushedCmd.Action != "refresh_now" {
+			t.Fatalf("unexpected SSE command: %+v", pushedCmd)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected instant SSE command broadcast within 1s")
 	}
+
 	rem5h := 88
 	remW := 70
 	vidRem := 920
@@ -287,7 +380,7 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 			Remaining:    &vidRem,
 			MonthlyTotal: &vidTot,
 		},
-		CommandID: cmd.ID,
+		CommandID: pushedCmd.ID,
 	})
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/report", bytes.NewReader(repJSON)))
@@ -295,14 +388,14 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 		t.Fatalf("report failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Passive reply #2 arrives with msg_seq=2 and fresh quota data!
+	// Passive reply #2 arrives with msg_seq=2 and rich Markdown quota card!
 	select {
 	case rDone := <-replyCh:
-		if rDone.MsgID != "m-4" || rDone.MsgSeq != 2 {
-			t.Fatalf("expected follow-up seq=2 for m-4, got %+v", rDone)
+		if rDone.MsgID != "m-4" || rDone.MsgSeq != 2 || rDone.MsgType != 2 {
+			t.Fatalf("expected rich follow-up seq=2 for m-4, got %+v", rDone)
 		}
 		if !strings.Contains(rDone.Content, "实时采集已完成") || !strings.Contains(rDone.Content, "88%") || !strings.Contains(rDone.Content, "70%") {
-			t.Fatalf("expected fresh quota summary, got %q", rDone.Content)
+			t.Fatalf("expected fresh quota markdown card, got %q", rDone.Content)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for QQ refresh follow-up reply")

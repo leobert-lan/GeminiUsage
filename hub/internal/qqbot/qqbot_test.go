@@ -301,6 +301,112 @@ func TestRunner_GatewayHandshakeHeartbeatAndMessages(t *testing.T) {
 	}
 }
 
+func TestClient_SendRichMessageGracefulDowngradeAndC2CMenu(t *testing.T) {
+	var msgCalls int
+	var menuSynced bool
+	var lastMarkdown string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/getAppAccessToken":
+			_, _ = w.Write([]byte(`{"access_token":"rich-tok","expires_in":7200}`))
+		case "/v2/menu":
+			if r.Method != http.MethodPut {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body struct {
+				Menu struct {
+					Items []MenuItem `json:"items"`
+				} `json:"menu"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.Menu.Items) == 3 && body.Menu.Items[0].Name == "查额度" {
+				menuSynced = true
+			}
+			_, _ = w.Write([]byte(`{}`))
+		case "/v2/users/u1/messages":
+			msgCalls++
+			var body struct {
+				MsgType  int              `json:"msg_type"`
+				Markdown *struct{ Content string `json:"content"` } `json:"markdown"`
+				Keyboard *KeyboardPayload `json:"keyboard"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.MsgType == 2 && body.Keyboard != nil {
+				// Simulate a bot without custom keyboard permission -> must downgrade to Markdown only.
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"code":40034127,"message":"keyboard not permitted"}`))
+				return
+			}
+			if body.MsgType == 2 && body.Markdown != nil {
+				lastMarkdown = body.Markdown.Content
+				_, _ = w.Write([]byte(`{"id":"md-ok-1"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"txt-ok-1"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	c := NewClient()
+	c.TokenURL = ts.URL + "/app/getAppAccessToken"
+
+	if err := c.SetC2CMenu(context.Background(), ts.URL, "app1", "sec1", DefaultC2CMenuItems()); err != nil {
+		t.Fatalf("SetC2CMenu failed: %v", err)
+	}
+	if !menuSynced {
+		t.Fatalf("expected PUT /v2/menu with 3 default items")
+	}
+
+	// First call tries Markdown+Keyboard (403) -> automatically downgrades to Markdown+CmdTags.
+	res1, err := c.SendRichMessage(context.Background(), RichMessageOptions{
+		APIBaseURL:          ts.URL,
+		AppID:               "app1",
+		AppSecret:           "sec1",
+		Scene:               SceneC2C,
+		OpenID:              "u1",
+		Markdown:            "### 额度看板",
+		MarkdownWithCmdTags: "### 额度看板\n" + CmdEnterTag("刷新"),
+		PlainFallback:       "额度看板",
+		Keyboard:            DefaultActionKeyboard(),
+		MsgID:               "m1",
+		MsgSeq:              1,
+	})
+	if err != nil {
+		t.Fatalf("SendRichMessage failed: %v", err)
+	}
+	if res1.Mode != "markdown" || res1.MsgID != "md-ok-1" {
+		t.Fatalf("expected markdown downgrade, got %+v", res1)
+	}
+	if !strings.Contains(lastMarkdown, `<qqbot-cmd-enter text="%E5%88%B7%E6%96%B0" />`) {
+		t.Fatalf("expected URL-encoded cmd enter tag, got %q", lastMarkdown)
+	}
+	if msgCalls != 2 {
+		t.Fatalf("expected 2 HTTP calls (keyboard denied + markdown ok), got %d", msgCalls)
+	}
+
+	// Second call must remember keyboardDenied and go straight to Markdown in 1 HTTP call!
+	res2, err := c.SendRichMessage(context.Background(), RichMessageOptions{
+		APIBaseURL:          ts.URL,
+		AppID:               "app1",
+		AppSecret:           "sec1",
+		Scene:               SceneC2C,
+		OpenID:              "u1",
+		Markdown:            "### 额度看板",
+		MarkdownWithCmdTags: "### 额度看板",
+		PlainFallback:       "额度看板",
+		Keyboard:            DefaultActionKeyboard(),
+		MsgID:               "m2",
+		MsgSeq:              1,
+	})
+	if err != nil || res2.Mode != "markdown" || msgCalls != 3 {
+		t.Fatalf("expected cached downgrade to take 1 call, got res=%+v calls=%d err=%v", res2, msgCalls, err)
+	}
+}
+
 func writeServerWSFrame(w *bufio.Writer, fin bool, opcode byte, payload []byte) {
 	b0 := opcode & 0x0F
 	if fin {

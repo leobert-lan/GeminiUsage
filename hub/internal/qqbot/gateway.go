@@ -66,6 +66,8 @@ type RuntimeStatus struct {
 	LastError         string `json:"lastError,omitempty"`
 	LastInboundAt     string `json:"lastInboundAt,omitempty"`
 	LastInboundOpenID string `json:"lastInboundOpenId,omitempty"`
+	RichMode          string `json:"richMode,omitempty"`   // "markdown+keyboard" | "markdown" | "text"
+	MenuStatus        string `json:"menuStatus,omitempty"` // Live result of PUT /v2/menu sync
 }
 
 type wsEnvelope struct {
@@ -124,6 +126,20 @@ func (r *Runner) Status() RuntimeStatus {
 	return r.status
 }
 
+// SetRichMode records the latest successful delivery tier for UI diagnostics.
+func (r *Runner) SetRichMode(mode string) {
+	r.updateStatus(func(st *RuntimeStatus) {
+		st.RichMode = mode
+	})
+}
+
+// SetMenuStatus records the latest C2C custom menu sync result for UI diagnostics.
+func (r *Runner) SetMenuStatus(status string) {
+	r.updateStatus(func(st *RuntimeStatus) {
+		st.MenuStatus = status
+	})
+}
+
 func (r *Runner) updateStatus(fn func(*RuntimeStatus)) {
 	r.mu.Lock()
 	fn(&r.status)
@@ -179,6 +195,11 @@ func (r *Runner) Run(parentCtx context.Context) {
 			lastCredKey = credKey
 			backoff = 2 * time.Second
 			r.Client.InvalidateToken()
+			r.Client.ResetCapabilities()
+			r.updateStatus(func(st *RuntimeStatus) {
+				st.RichMode = ""
+				st.MenuStatus = ""
+			})
 		}
 
 		r.updateStatus(func(st *RuntimeStatus) {
@@ -431,6 +452,21 @@ func (r *Runner) runOnce(
 					st.ConnectedAt = time.Now().UTC().Format(time.RFC3339)
 					st.LastError = ""
 				})
+				// Best-effort initial sync of the C2C bottom custom menu once per session connect.
+				go func(c GatewayConfig) {
+					if r.Status().MenuStatus != "" {
+						return
+					}
+					menuCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					if err := r.Client.SetC2CMenu(menuCtx, c.APIBaseURL, c.AppID, c.AppSecret, DefaultC2CMenuItems()); err != nil {
+						r.logf("c2c menu auto-sync skipped/failed: %v", err)
+						r.SetMenuStatus("未开通或受限：" + err.Error())
+					} else {
+						r.logf("c2c bottom menu synced (查额度 / 实时刷新 / 更多)")
+						r.SetMenuStatus("已同步（查额度 / 实时刷新 / 更多）")
+					}
+				}(cfg)
 			case "RESUMED":
 				wasConnected = true
 				r.logf("session resumed")

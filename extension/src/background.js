@@ -12,6 +12,7 @@
 import { parseGooglePageSnapshot } from './pageParser.js';
 import {
   ackHubCommand,
+  buildEventStreamRequest,
   computeNextScheduledRun,
   isWithinActiveWindow,
   loadHubConfig,
@@ -27,6 +28,12 @@ const SPA_SETTLE_DELAY_MS = 3500;
 const INTER_URL_DELAY_MS = 1200;
 
 let isRunning = false;
+let streamController = null;
+let streamConnected = false;
+let streamConnecting = false;
+let streamReconnectTimer = null;
+let streamBackoffMs = 3000;
+let lastHandledCommandId = '';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -76,18 +83,132 @@ async function scheduleNextRefresh(cfg, now = new Date()) {
   await chrome.alarms.create(ALARM_REFRESH, { when: nextAt.getTime() });
 }
 
+function stopEventStream() {
+  if (streamReconnectTimer) {
+    clearTimeout(streamReconnectTimer);
+    streamReconnectTimer = null;
+  }
+  if (streamController) {
+    try {
+      streamController.abort();
+    } catch {
+      // ignore
+    }
+    streamController = null;
+  }
+  streamConnected = false;
+  streamConnecting = false;
+}
+
+function scheduleStreamReconnect() {
+  if (streamReconnectTimer) return;
+  const delay = streamBackoffMs;
+  streamBackoffMs = Math.min(30000, streamBackoffMs * 2);
+  streamReconnectTimer = setTimeout(() => {
+    streamReconnectTimer = null;
+    ensureEventStream().catch(() => {});
+  }, delay);
+}
+
+function handleIncomingCommand(cmd, source) {
+  if (!cmd || cmd.action !== 'refresh_now' || !cmd.id) return;
+  if (cmd.id === lastHandledCommandId) return;
+  lastHandledCommandId = cmd.id;
+  console.log(`[GeminiUsage] command received via ${source}:`, cmd.id, cmd.reason || '');
+  runCollectorSweep({ commandId: cmd.id, forceReport: true }).catch((err) => {
+    console.error('[GeminiUsage] command sweep failed:', err);
+  });
+}
+
+async function ensureEventStream() {
+  if (streamConnected || streamConnecting) return;
+  const cfg = await loadHubConfig();
+  const reqInfo = buildEventStreamRequest(cfg);
+  if (!reqInfo) {
+    stopEventStream();
+    return;
+  }
+
+  streamConnecting = true;
+  const controller = new AbortController();
+  streamController = controller;
+
+  try {
+    const res = await fetch(reqInfo.url, {
+      method: 'GET',
+      headers: reqInfo.headers,
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`SSE HTTP ${res.status}`);
+    }
+
+    streamConnecting = false;
+    streamConnected = true;
+    streamBackoffMs = 3000;
+    console.log('[GeminiUsage] SSE connected (instant wake-up ready):', cfg.hubUrl);
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+      let sepIdx;
+      while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        if (!block || block.startsWith(':')) continue;
+
+        let eventName = 'message';
+        const dataLines = [];
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (eventName === 'command' && dataLines.length > 0) {
+          try {
+            const cmd = JSON.parse(dataLines.join('\n'));
+            handleIncomingCommand(cmd, 'sse');
+          } catch (err) {
+            console.warn('[GeminiUsage] invalid SSE command payload:', err);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      console.warn('[GeminiUsage] SSE disconnected:', err?.message || err);
+    }
+  } finally {
+    if (streamController === controller) {
+      streamController = null;
+      streamConnected = false;
+      streamConnecting = false;
+      if (!controller.signal.aborted) {
+        scheduleStreamReconnect();
+      }
+    }
+  }
+}
+
 export async function syncAlarms() {
   const cfg = await loadHubConfig();
   await chrome.alarms.clear(ALARM_REFRESH);
   await chrome.alarms.clear(ALARM_HUB_POLL);
+  stopEventStream();
 
   if (cfg.enabled && cfg.hubUrl) {
+    // 1-minute alarm acts purely as an MV3 Service Worker reconnect watchdog when SSE drops.
     await chrome.alarms.create(ALARM_HUB_POLL, { periodInMinutes: 1 });
     await scheduleNextRefresh(cfg, new Date());
     await setBadge('ON', '#10b981');
-    console.log('[GeminiUsage] alarms synced; sending immediate online heartbeat to', cfg.hubUrl);
-    // Fire an immediate heartbeat so Hub marks this collector online right away instead of waiting 60s.
-    handlePollAlarm().catch(() => {});
+    streamBackoffMs = 3000;
+    ensureEventStream().catch(() => {});
   } else {
     await setBadge('', '#64748b');
   }
@@ -389,11 +510,13 @@ export async function runActiveTabCapture() {
 async function handlePollAlarm() {
   const cfg = await loadHubConfig();
   if (!cfg.enabled || !cfg.hubUrl) return;
+  // When the localhost SSE push stream is healthy, skip redundant HTTP polling.
+  if (streamConnected) return;
+  ensureEventStream().catch(() => {});
   try {
     const cmd = await pollHubCommand(cfg);
     if (cmd && cmd.action === 'refresh_now') {
-      console.log('[GeminiUsage] received remote command:', cmd.id, cmd.reason);
-      await runCollectorSweep({ commandId: cmd.id, forceReport: true });
+      handleIncomingCommand(cmd, 'poll_fallback');
     }
   } catch (err) {
     console.warn('[GeminiUsage] poll hub failed:', err?.message || err);
@@ -416,6 +539,8 @@ async function handleScheduledRefreshAlarm() {
 
 chrome.runtime.onInstalled.addListener(() => syncAlarms());
 chrome.runtime.onStartup.addListener(() => syncAlarms());
+// Re-establish localhost SSE stream whenever Chrome wakes this MV3 Service Worker.
+ensureEventStream().catch(() => {});
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_REFRESH) handleScheduledRefreshAlarm();

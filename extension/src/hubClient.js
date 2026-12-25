@@ -152,6 +152,23 @@ export async function checkHubHealth(cfg) {
   return res.json();
 }
 
+export function buildEventStreamRequest(cfg) {
+  if (!cfg.enabled || !cfg.hubUrl) return null;
+  const qs = new URLSearchParams({
+    nodeId: cfg.nodeId,
+    label: cfg.nodeLabel,
+    collectorType: 'chrome_extension',
+    email: cfg.accountEmail || '',
+  });
+  return {
+    url: `${cfg.hubUrl}/api/events/stream?${qs.toString()}`,
+    headers: {
+      ...buildHeaders(cfg, false),
+      Accept: 'text/event-stream',
+    },
+  };
+}
+
 export async function pollHubCommand(cfg) {
   if (!cfg.enabled || !cfg.hubUrl) return null;
   const qs = new URLSearchParams({

@@ -52,7 +52,9 @@ type Server struct {
 	Now              func() time.Time
 	QQRefreshTimeout time.Duration
 	QQRefreshSettle  time.Duration
+	SSEPingInterval  time.Duration
 
+	broker    *commandBroker
 	qqWaitMu  sync.Mutex
 	qqWaiters map[string]*qqRefreshWaiter
 
@@ -75,6 +77,8 @@ func New(st *store.Store, notifier *notify.Dispatcher, sent *sentinel.Sentinel, 
 		Now:              time.Now,
 		QQRefreshTimeout: 150 * time.Second,
 		QQRefreshSettle:  5 * time.Second,
+		SSEPingInterval:  20 * time.Second,
+		broker:           newCommandBroker(),
 		qqWaiters:        make(map[string]*qqRefreshWaiter),
 		assets:           make(map[string]cachedAsset),
 		mux:              http.NewServeMux(),
@@ -138,10 +142,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/commands/trigger", s.withAuth(s.handleTriggerCommand))
 	s.mux.HandleFunc("/api/commands/poll", s.withAuth(s.handlePollCommand))
 	s.mux.HandleFunc("/api/commands/ack", s.withAuth(s.handleAckCommand))
+	s.mux.HandleFunc("/api/events/stream", s.withAuth(s.handleEventStream))
 	s.mux.HandleFunc("/api/accounts", s.withAuth(s.handleAccounts))
 	s.mux.HandleFunc("/api/accounts/", s.withAuth(s.handleAccountByID))
 	s.mux.HandleFunc("/api/settings", s.withAuth(s.handleSettings))
 	s.mux.HandleFunc("/api/notify/test", s.withAuth(s.handleNotifyTest))
+	s.mux.HandleFunc("/api/qqbot/menu", s.withAuth(s.handleQQBotSyncMenu))
 	s.mux.HandleFunc("/api/sentinel/check", s.withAuth(s.handleSentinelCheck))
 	s.mux.HandleFunc("/", s.handleStatic)
 }
@@ -342,10 +348,12 @@ func (s *Server) handleTriggerCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	log.Printf("[hub] trigger: cmd=%s target=%s action=%s reason=%s", cmd.ID, cmd.TargetNodeID, cmd.Action, cmd.Reason)
+	pushed := s.BroadcastCommand(cmd)
+	log.Printf("[hub] trigger: cmd=%s target=%s action=%s reason=%s sseWoken=%d", cmd.ID, cmd.TargetNodeID, cmd.Action, cmd.Reason, pushed)
 	writeJSON(w, r, http.StatusOK, map[string]any{
-		"ok":      true,
-		"command": cmd,
+		"ok":       true,
+		"command":  cmd,
+		"sseWoken": pushed,
 	})
 }
 
@@ -502,12 +510,32 @@ func (s *Server) handleNotifyTest(w http.ResponseWriter, r *http.Request) {
 	results := s.Notifier.SendAll(
 		r.Context(),
 		cfg,
-		"GeminiUsage Hub 测试推送",
-		fmt.Sprintf("来自 Jetson 智能总端的连通性测试（%s）", s.Now().Format("15:04:05")),
+		"GeminiUsage 测试推送",
+		fmt.Sprintf("来自本机总端的连通性测试（%s）", s.Now().Format("15:04:05")),
 	)
 	writeJSON(w, r, http.StatusOK, map[string]any{
 		"ok":      true,
 		"results": results,
+	})
+}
+
+func (s *Server) handleQQBotSyncMenu(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	err := s.SyncQQBotMenu(r.Context())
+	if err != nil {
+		writeJSON(w, r, http.StatusOK, map[string]any{
+			"ok":          false,
+			"error":       err.Error(),
+			"qqbotStatus": s.QQBotStatus(),
+		})
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{
+		"ok":          true,
+		"qqbotStatus": s.QQBotStatus(),
 	})
 }
 

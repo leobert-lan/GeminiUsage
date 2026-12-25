@@ -78,6 +78,11 @@ type cachedToken struct {
 	expiresAt time.Time
 }
 
+type capabilityCache struct {
+	keyboardDenied bool
+	markdownDenied bool
+}
+
 // Client handles OAuth2 token caching and QQ Bot OpenAPI v2 calls.
 type Client struct {
 	HTTPClient *http.Client
@@ -86,6 +91,7 @@ type Client struct {
 
 	mu    sync.Mutex
 	token cachedToken
+	caps  map[string]capabilityCache
 }
 
 func NewClient() *Client {
@@ -93,7 +99,46 @@ func NewClient() *Client {
 		HTTPClient: &http.Client{Timeout: 12 * time.Second},
 		TokenURL:   DefaultTokenURL,
 		Now:        time.Now,
+		caps:       make(map[string]capabilityCache),
 	}
+}
+
+func (c *Client) getCapability(appKey string) capabilityCache {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.caps == nil {
+		return capabilityCache{}
+	}
+	return c.caps[appKey]
+}
+
+func (c *Client) markKeyboardDenied(appKey string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.caps == nil {
+		c.caps = make(map[string]capabilityCache)
+	}
+	st := c.caps[appKey]
+	st.keyboardDenied = true
+	c.caps[appKey] = st
+}
+
+func (c *Client) markMarkdownDenied(appKey string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.caps == nil {
+		c.caps = make(map[string]capabilityCache)
+	}
+	st := c.caps[appKey]
+	st.markdownDenied = true
+	c.caps[appKey] = st
+}
+
+// ResetCapabilities clears cached feature-denial flags (e.g. after switching Bot credentials).
+func (c *Client) ResetCapabilities() {
+	c.mu.Lock()
+	c.caps = make(map[string]capabilityCache)
+	c.mu.Unlock()
 }
 
 func (c *Client) httpClient() *http.Client {

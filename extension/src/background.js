@@ -18,6 +18,7 @@ import {
   loadHubConfig,
   pollHubCommand,
   postHubReport,
+  resolveSweepUrls,
   saveLastRun,
 } from './hubClient.js';
 
@@ -622,10 +623,13 @@ export async function runCollectorSweep({ commandId = '', forceReport = false } 
   const sweepStart = Date.now();
   try {
     const cfg = await loadHubConfig();
-    const urls = cfg.targetUrls?.length
-      ? cfg.targetUrls
-      : ['https://antigravity.google.com', 'https://one.google.com/ai/activity', 'https://labs.google/fx/tools/flow'];
-    console.log('[GeminiUsage] sweep start:', { nodeId: cfg.nodeId, urlsCount: urls.length, commandId });
+    const urls = resolveSweepUrls(cfg);
+    console.log('[GeminiUsage] sweep start:', {
+      nodeId: cfg.nodeId,
+      urlsCount: urls.length,
+      captureAntigravityWeb: Boolean(cfg.captureAntigravityWeb),
+      commandId,
+    });
 
     const parsedList = [];
     const entries = [];

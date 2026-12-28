@@ -95,7 +95,80 @@ func normalizeStoreData(d model.StoreData) model.StoreData {
 	if d.Settings.Notify.OneBot.TargetType == "" {
 		d.Settings.Notify.OneBot.TargetType = "private"
 	}
+	d.Settings.WSL = normalizeWSLSettings(d.Settings.WSL)
 	return d
+}
+
+func normalizeWSLSettings(w model.WSLSettings) model.WSLSettings {
+	def := model.DefaultSettings().WSL
+	w.Distro = strings.TrimSpace(w.Distro)
+	if w.Distro == "" {
+		w.Distro = def.Distro
+	}
+	w.BinaryPath = strings.TrimSpace(w.BinaryPath)
+	if w.BinaryPath == "" {
+		w.BinaryPath = def.BinaryPath
+	}
+	w.ProfilesRoot = strings.TrimRight(strings.TrimSpace(w.ProfilesRoot), "/")
+	if w.ProfilesRoot == "" {
+		w.ProfilesRoot = def.ProfilesRoot
+	}
+	if w.IntervalMinutes < 0 {
+		w.IntervalMinutes = def.IntervalMinutes
+	}
+	if w.ActiveStartHour < 0 || w.ActiveStartHour > 23 {
+		w.ActiveStartHour = def.ActiveStartHour
+	}
+	if w.ActiveEndHour < 0 || w.ActiveEndHour > 24 {
+		w.ActiveEndHour = def.ActiveEndHour
+	}
+	if w.ActiveStartHour == 0 && w.ActiveEndHour == 0 {
+		w.ActiveStartHour = def.ActiveStartHour
+		w.ActiveEndHour = def.ActiveEndHour
+	}
+	if w.TimeoutSeconds < 5 || w.TimeoutSeconds > 180 {
+		w.TimeoutSeconds = def.TimeoutSeconds
+	}
+	if w.Profiles == nil {
+		w.Profiles = []model.WSLProfile{}
+	}
+	seen := make(map[string]bool, len(w.Profiles))
+	cleaned := make([]model.WSLProfile, 0, len(w.Profiles))
+	for _, p := range w.Profiles {
+		id := sanitizeWSLProfileID(p.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		p.ID = id
+		p.Email = strings.TrimSpace(strings.ToLower(p.Email))
+		p.Label = strings.TrimSpace(p.Label)
+		if p.Tier != "" {
+			p.Tier = model.GetTierPreset(p.Tier).ID
+		} else {
+			p.Tier = "ai_pro"
+		}
+		if p.BillingResetDay < 0 || p.BillingResetDay > 31 {
+			p.BillingResetDay = 0
+		}
+		cleaned = append(cleaned, p)
+	}
+	w.Profiles = cleaned
+	return w
+}
+
+func sanitizeWSLProfileID(raw string) string {
+	raw = strings.TrimSpace(strings.ToLower(raw))
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // isAutoNodeLabel matches auto-generated extension node IDs like "pc_y90vkt"
@@ -533,8 +606,13 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 	}
 
 	// 3. Merge coding quota
+	// 权威来源保护：当账号的编程额度已由本机 WSL 官方 agy CLI 接管（Source == "agy_cli"）时，
+	// 忽略来自旧版 Chrome 扩展的 antigravity_web 失败/缓存告警，避免网页弹窗失败污染权威 CLI 数据。
 	codingStaleReport := req.Coding != nil && req.Coding.Fresh != nil && !*req.Coding.Fresh
-	if req.Coding != nil {
+	ignoreStaleWebOverCLI := codingStaleReport &&
+		acc.Coding.Source == "agy_cli" &&
+		(req.Coding.Source == "antigravity_web" || node.CollectorType == "chrome_extension")
+	if req.Coding != nil && !ignoreStaleWebOverCLI {
 		if codingStaleReport {
 			// 未确认拿到最新数据：严格保留原有历史额度与 LastSyncedAt 不覆盖，仅记录失败状态与原因。
 			reason := strings.TrimSpace(req.Coding.StaleReason)
@@ -645,7 +723,7 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 
 	// 5. Auto-ack command if commandId was supplied
 	if req.CommandID != "" {
-		if codingStaleReport {
+		if codingStaleReport && !ignoreStaleWebOverCLI {
 			s.ackCommandLocked(req.CommandID, nodeID, "warn", node.LastMessage)
 		} else {
 			s.ackCommandLocked(req.CommandID, nodeID, "done", "上报已完成")
@@ -716,6 +794,59 @@ func (s *Store) TouchNode(nodeID, label, collectorType, email string, now time.T
 		node.AccountEmail = strings.TrimSpace(strings.ToLower(email))
 	}
 	node.LastSeenAt = now.UTC().Format(time.RFC3339)
+}
+
+// SyncWSLNodes registers/refreshes heartbeats for enabled WSL agy profiles so they remain
+// visible as online nodes in the Web UI and QQ "节点" summary without external extension polling.
+// Profiles disabled or removed from WSLSettings are removed from the active wsl_agy node registry.
+func (s *Store) SyncWSLNodes(cfg model.WSLSettings, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	nowStr := now.UTC().Format(time.RFC3339)
+	active := make(map[string]bool, len(cfg.Profiles))
+
+	if cfg.Enabled {
+		for _, p := range cfg.Profiles {
+			if !p.Enabled || strings.TrimSpace(p.ID) == "" {
+				continue
+			}
+			nodeID := "wsl_" + p.ID
+			active[nodeID] = true
+			node, exists := s.data.Nodes[nodeID]
+			if !exists {
+				node = &model.CollectorNode{
+					NodeID:        nodeID,
+					CollectorType: "wsl_agy",
+					LastStatus:    "ok",
+					LastMessage:   "WSL 受控实例就绪",
+				}
+				s.data.Nodes[nodeID] = node
+			}
+			node.CollectorType = "wsl_agy"
+			if !node.LabelPinned {
+				lbl := strings.TrimSpace(p.Label)
+				if lbl == "" {
+					if at := strings.IndexByte(p.Email, '@'); at > 0 {
+						lbl = p.Email[:at]
+					} else {
+						lbl = p.ID
+					}
+				}
+				node.Label = "WSL · " + lbl
+			}
+			if p.Email != "" {
+				node.AccountEmail = strings.TrimSpace(strings.ToLower(p.Email))
+			}
+			node.LastSeenAt = nowStr
+		}
+	}
+
+	for id, n := range s.data.Nodes {
+		if n.CollectorType == "wsl_agy" && !active[id] {
+			delete(s.data.Nodes, id)
+		}
+	}
 }
 
 // RenameNode sets a user-defined display label for an existing collector node and pins it

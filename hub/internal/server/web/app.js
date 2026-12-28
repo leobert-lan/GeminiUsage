@@ -220,12 +220,17 @@
             }
 
             const nodeDotCls = !n.online ? '' : n.lastStatus === 'warn' ? 'warn' : 'ok';
+            const isWSL = n.collectorType === 'wsl_agy';
+            const roleTag = isWSL
+              ? '<span class="node-role-tag wsl">WSL · CLI</span>'
+              : '<span class="node-role-tag chrome">Chrome · Flow</span>';
             return `<div class="node-row ${n.online ? '' : 'offline'}" data-node-id="${esc(n.nodeId)}">
               <div class="node-info">
                 <span class="dot ${nodeDotCls}"></span>
                 <div class="node-text">
                   <div class="node-title-row">
                     <span class="node-name">${esc(displayName)}</span>
+                    ${roleTag}
                     ${showIdTag ? `<code class="node-id-tag">${esc(n.nodeId)}</code>` : ''}
                     ${n.online ? '' : '<span class="node-state-tag">离线</span>'}
                   </div>
@@ -235,7 +240,7 @@
               <div class="node-actions">
                 <button class="btn sm" type="button" data-node-trigger="${esc(n.nodeId)}" ${n.online ? '' : 'title="节点离线，指令将在其上线后生效"'}>采集</button>
                 <button class="btn sm" type="button" data-node-rename="${esc(n.nodeId)}">改名</button>
-                <button class="btn sm danger" type="button" data-node-delete="${esc(n.nodeId)}" data-node-label="${esc(displayName)}" data-node-online="${n.online ? '1' : '0'}">删除</button>
+                ${isWSL ? '' : `<button class="btn sm danger" type="button" data-node-delete="${esc(n.nodeId)}" data-node-label="${esc(displayName)}" data-node-online="${n.online ? '1' : '0'}">删除</button>`}
               </div>
             </div>`;
           })
@@ -407,12 +412,20 @@
     const btn = $('btnTriggerAll');
     btn.disabled = true;
     try {
-      await api('/api/commands/trigger', {
+      const { data } = await api('/api/commands/trigger', {
         method: 'POST',
         body: { targetNodeId: nodeId, action: 'refresh_now', reason: 'web_ui' },
       });
-      toast(nodeId === 'all' ? '已下发采集指令，等待电脑回报' : '已向该节点下发采集指令');
-      setTimeout(() => refresh(true), 2500);
+      const wslCnt = data?.wslTriggered || 0;
+      const sseCnt = data?.sseWoken || 0;
+      if (wslCnt > 0) {
+        toast(`已触发 ${wslCnt} 个 WSL 实例实时查询${sseCnt > 0 ? `（并通知 ${sseCnt} 个扩展）` : ''}`);
+        setTimeout(() => refresh(true), 2200);
+        setTimeout(() => refresh(true), 5000);
+      } else {
+        toast(nodeId === 'all' ? '已下发采集指令，等待电脑回报' : '已向该节点下发采集指令');
+        setTimeout(() => refresh(true), 2500);
+      }
     } catch (e) {
       toast(e.message);
     } finally {
@@ -666,11 +679,100 @@
     }
   }
 
+  function formatWSLProfilesText(profiles) {
+    if (!Array.isArray(profiles) || profiles.length === 0) return '';
+    return profiles
+      .map((p) => {
+        const prefix = p.enabled === false ? '# ' : '';
+        return `${prefix}${p.id} | ${p.email || ''} | ${p.label || ''} | ${p.tier || 'ai_pro'}`;
+      })
+      .join('\n');
+  }
+
+  function parseWSLProfilesText(raw) {
+    const out = [];
+    for (const line of String(raw || '').split(/\r?\n/)) {
+      let s = line.trim();
+      if (!s) continue;
+      let enabled = true;
+      if (s.startsWith('#')) {
+        enabled = false;
+        s = s.replace(/^#+\s*/, '');
+      }
+      const parts = s.split('|').map((x) => x.trim());
+      const id = (parts[0] || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      if (!id) continue;
+      out.push({
+        id,
+        email: (parts[1] || '').toLowerCase(),
+        label: parts[2] || '',
+        tier: parts[3] || 'ai_pro',
+        enabled,
+      });
+    }
+    return out;
+  }
+
+  function renderWSLStatus(st) {
+    const badge = $('wslStatusBadge');
+    const detail = $('wslStatusDetail');
+    if (!badge || !detail) return;
+    badge.className = 'qq-status';
+    if (!st) {
+      badge.textContent = '未检测';
+      return;
+    }
+    if (st.error) {
+      badge.classList.add('bad');
+      badge.textContent = '环境异常';
+      detail.textContent = st.error;
+      return;
+    }
+    if (!st.distroReady || !st.binaryReady) {
+      badge.classList.add('warn');
+      badge.textContent = '待安装';
+      detail.textContent = `未检测到 ${st.distro || 'GeminiAgyWSL'} 或 ${st.binaryPath || '/usr/local/bin/agy'}`;
+      return;
+    }
+    const profs = Array.isArray(st.profiles) ? st.profiles : [];
+    const authed = profs.filter((p) => p.authenticated).length;
+    const unauthedNames = profs.filter((p) => p.enabled && !p.authenticated).map((p) => p.id);
+    if (st.enabled && profs.length > 0 && unauthedNames.length === 0) {
+      badge.classList.add('ok');
+      badge.textContent = `就绪 · agy ${st.agyVersion || ''}`.trim();
+      detail.textContent = `WSL「${st.distro}」正常，${authed}/${profs.length} 个账号实例已检测到登录凭证。`;
+    } else if (profs.length > 0 && unauthedNames.length > 0) {
+      badge.classList.add('warn');
+      badge.textContent = `待登录 (${authed}/${profs.length})`;
+      detail.textContent = `WSL「${st.distro}」已装 agy ${st.agyVersion || ''}；以下实例尚未登录：${unauthedNames.join(', ')}（运行 wsl-agy.ps1 login <id>）。`;
+    } else {
+      badge.classList.add('ok');
+      badge.textContent = `环境就绪 · agy ${st.agyVersion || ''}`.trim();
+      detail.textContent = `WSL「${st.distro}」已就绪，请在下方填写账号实例并勾选启用。`;
+    }
+  }
+
+  async function probeWSLStatus() {
+    try {
+      const { data } = await api('/api/wsl/status');
+      renderWSLStatus(data.status);
+    } catch (e) {
+      renderWSLStatus({ error: e.message });
+    }
+  }
+
   $('btnSettings').onclick = async () => {
     try {
       const { data } = await api('/api/settings');
       const s = data.settings;
       const qb = s.notify.qqbot || {};
+      const wsl = s.wsl || {};
+      $('cWslOn').checked = !!wsl.enabled;
+      $('cWslDistro').value = wsl.distro || 'GeminiAgyWSL';
+      $('cWslInterval').value = String(wsl.intervalMinutes ?? 60);
+      $('cWslStartHour').value = String(wsl.activeStartHour ?? 8);
+      $('cWslEndHour').value = String(wsl.activeEndHour ?? 22);
+      $('cWslProfiles').value = formatWSLProfilesText(wsl.profiles || []);
       $('cBarkOn').checked = !!s.notify.bark.enabled;
       $('cBarkUrl').value = s.notify.bark.serverUrl || '';
       $('cNtfyOn').checked = !!s.notify.ntfy.enabled;
@@ -683,6 +785,7 @@
       $('cNotifyRemote').checked = !!s.notify.notifyOnRemoteDone;
       renderQQStatus(data.qqbotStatus, qb);
       $('cfgModal').classList.remove('hidden');
+      probeWSLStatus();
     } catch (e) {
       toast(e.message);
     }
@@ -692,6 +795,18 @@
     e.preventDefault();
     const { data } = await api('/api/settings');
     const cur = data.settings;
+    cur.wsl = {
+      ...(cur.wsl || {}),
+      enabled: $('cWslOn').checked,
+      distro: $('cWslDistro').value.trim() || 'GeminiAgyWSL',
+      binaryPath: cur.wsl?.binaryPath || '/usr/local/bin/agy',
+      profilesRoot: cur.wsl?.profilesRoot || '/var/lib/agy-profiles',
+      intervalMinutes: Math.max(0, Number($('cWslInterval').value) || 0),
+      activeStartHour: Number($('cWslStartHour').value),
+      activeEndHour: Number($('cWslEndHour').value),
+      timeoutSeconds: cur.wsl?.timeoutSeconds || 35,
+      profiles: parseWSLProfilesText($('cWslProfiles').value),
+    };
     cur.notify.bark = { enabled: $('cBarkOn').checked, serverUrl: $('cBarkUrl').value.trim(), group: 'GeminiUsage' };
     cur.notify.ntfy = { enabled: $('cNtfyOn').checked, topicUrl: $('cNtfyUrl').value.trim() };
     cur.notify.qqbot = {
@@ -706,7 +821,33 @@
     const saved = await api('/api/settings', { method: 'PUT', body: cur });
     renderQQStatus(saved.data.qqbotStatus, saved.data.settings.notify.qqbot);
     $('cfgModal').classList.add('hidden');
-    toast(cur.notify.qqbot.enabled ? '设置已保存，QQ 机器人正在连线' : '设置已保存');
+    toast(cur.wsl.enabled ? '设置已保存，WSL 受控实例已生效' : '设置已保存');
+    refresh(true);
+  };
+
+  $('btnCheckWsl').onclick = async () => {
+    const btn = $('btnCheckWsl');
+    btn.disabled = true;
+    try {
+      await probeWSLStatus();
+      toast('已完成 WSL 状态检测');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('btnRefreshWsl').onclick = async () => {
+    const btn = $('btnRefreshWsl');
+    btn.disabled = true;
+    try {
+      const { data } = await api('/api/wsl/refresh', { method: 'POST', body: { targetNodeId: 'all' } });
+      toast(`WSL 采集完成：${data.freshCount}/${data.total} 个账号成功`);
+      refresh(true);
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      btn.disabled = false;
+    }
   };
 
   $('btnTestPush').onclick = async () => {

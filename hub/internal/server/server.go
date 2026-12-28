@@ -32,6 +32,7 @@ import (
 	"gemini-usage-hub/internal/qqbot"
 	"gemini-usage-hub/internal/sentinel"
 	"gemini-usage-hub/internal/store"
+	"gemini-usage-hub/internal/wslagy"
 )
 
 //go:embed web/*
@@ -49,6 +50,7 @@ type Server struct {
 	Notifier         *notify.Dispatcher
 	Sentinel         *sentinel.Sentinel
 	QQBot            *qqbot.Runner
+	WSL              *wslagy.Runner
 	Token            string // Optional shared secret (X-Hub-Token)
 	Now              func() time.Time
 	QQRefreshTimeout time.Duration
@@ -74,6 +76,7 @@ func New(st *store.Store, notifier *notify.Dispatcher, sent *sentinel.Sentinel, 
 		Store:            st,
 		Notifier:         notifier,
 		Sentinel:         sent,
+		WSL:              wslagy.NewRunner(nil),
 		Token:            strings.TrimSpace(token),
 		Now:              time.Now,
 		QQRefreshTimeout: 150 * time.Second,
@@ -152,6 +155,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/notify/test", s.withAuth(s.handleNotifyTest))
 	s.mux.HandleFunc("/api/qqbot/menu", s.withAuth(s.handleQQBotSyncMenu))
 	s.mux.HandleFunc("/api/sentinel/check", s.withAuth(s.handleSentinelCheck))
+	s.mux.HandleFunc("/api/wsl/status", s.withAuth(s.handleWSLStatus))
+	s.mux.HandleFunc("/api/wsl/refresh", s.withAuth(s.handleWSLRefresh))
 	s.mux.HandleFunc("/", s.handleStatic)
 }
 
@@ -243,6 +248,7 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.Now()
+	s.syncWSLNodesNow()
 	data, nodes := s.Store.Snapshot(now)
 
 	// ETag couples revision + current minute so unchanged polls hit 304 Not Modified.
@@ -286,14 +292,30 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := s.Now()
-	acc, isNew, err := s.Store.ApplyReport(req, now)
+	acc, isNew, err := s.applyReportInternal(req)
 	if err != nil {
 		writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	log.Printf("[hub] report: node=%s email=%s cmd=%s 5h=%d%% week=%d%% video=%d stale=%v reason=%q",
-		req.NodeID, acc.Email, req.CommandID, acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct, acc.Video.Remaining, acc.Coding.Stale, acc.Coding.StaleReason)
+
+	writeJSON(w, r, http.StatusOK, map[string]any{
+		"ok":       true,
+		"isNew":    isNew,
+		"account":  acc,
+		"revision": s.Store.Revision(),
+	})
+}
+
+// applyReportInternal merges a report from either an HTTP collector (Chrome Extension)
+// or the in-process WSL agy runner through the single authoritative Store + QQ waiter pipeline.
+func (s *Server) applyReportInternal(req model.ReportRequest) (model.Account, bool, error) {
+	now := s.Now()
+	acc, isNew, err := s.Store.ApplyReport(req, now)
+	if err != nil {
+		return model.Account{}, false, err
+	}
+	log.Printf("[hub] report: node=%s type=%s email=%s cmd=%s 5h=%d%% week=%d%% video=%d stale=%v reason=%q",
+		req.NodeID, req.CollectorType, acc.Email, req.CommandID, acc.Coding.RemainingPct, acc.Coding.WeeklyRemainingPct, acc.Video.Remaining, acc.Coding.Stale, acc.Coding.StaleReason)
 
 	// Wake any pending QQ "刷新" session waiting for this commandID.
 	handledByQQ := s.notifyQQRefreshReport(req.CommandID, req.NodeID, acc.Coding.Stale)
@@ -330,13 +352,7 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 			s.Notifier.SendAll(ctx, ncfg, title, body)
 		}(acc, cfg)
 	}
-
-	writeJSON(w, r, http.StatusOK, map[string]any{
-		"ok":       true,
-		"isNew":    isNew,
-		"account":  acc,
-		"revision": s.Store.Revision(),
-	})
+	return acc, isNew, nil
 }
 
 func (s *Server) handleTriggerCommand(w http.ResponseWriter, r *http.Request) {
@@ -356,12 +372,14 @@ func (s *Server) handleTriggerCommand(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	wslTriggered := s.TriggerWSLRefreshAsync(cmd.TargetNodeID, cmd.ID, cmd.Reason)
 	pushed := s.BroadcastCommand(cmd)
-	log.Printf("[hub] trigger: cmd=%s target=%s action=%s reason=%s sseWoken=%d", cmd.ID, cmd.TargetNodeID, cmd.Action, cmd.Reason, pushed)
+	log.Printf("[hub] trigger: cmd=%s target=%s action=%s reason=%s wslTriggered=%d sseWoken=%d", cmd.ID, cmd.TargetNodeID, cmd.Action, cmd.Reason, wslTriggered, pushed)
 	writeJSON(w, r, http.StatusOK, map[string]any{
-		"ok":       true,
-		"command":  cmd,
-		"sseWoken": pushed,
+		"ok":           true,
+		"command":      cmd,
+		"wslTriggered": wslTriggered,
+		"sseWoken":     pushed,
 	})
 }
 
@@ -567,6 +585,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		s.syncWSLNodesNow()
 		s.ReloadQQBot()
 		writeJSON(w, r, http.StatusOK, map[string]any{
 			"ok":          true,

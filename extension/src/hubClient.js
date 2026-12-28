@@ -27,10 +27,12 @@ export const DEFAULT_HUB_CONFIG = Object.freeze({
   intervalHours: 6, // 默认每 6 小时查一次，仅在活跃时段内自动执行
   activeStartHour: 8, // 早上 08:00 开始
   activeEndHour: 22,  // 晚上 22:00 停止（夜间不自动拉取）
+  // 架构分工：Antigravity 编程额度由本机 WSL 受控 agy 实例采集，Chrome 扩展默认仅采集 Flow / Google One 视频积分。
+  // 仅当用户显式开启 captureAntigravityWeb 时，后台巡检才会访问 antigravity.google.com。
+  captureAntigravityWeb: false,
   targetUrls: [
-    'https://antigravity.google.com',
-    'https://one.google.com/ai/activity',
     'https://labs.google/fx/tools/flow',
+    'https://one.google.com/ai/activity',
   ],
 });
 
@@ -59,8 +61,25 @@ export function normalizeHubConfig(raw) {
     intervalHours: Number.isFinite(hours) && hours >= 1 && hours <= 24 ? hours : 6,
     activeStartHour: Number.isInteger(startH) && startH >= 0 && startH <= 23 ? startH : 8,
     activeEndHour: Number.isInteger(endH) && endH >= 1 && endH <= 24 ? endH : 22,
+    captureAntigravityWeb: Boolean(src.captureAntigravityWeb),
     targetUrls: urls.length > 0 ? urls : [...DEFAULT_HUB_CONFIG.targetUrls],
   };
+}
+
+/**
+ * 解析后台巡检实际访问的目标页列表。
+ * 当 captureAntigravityWeb 为 false（默认）时，自动过滤旧配置中残留的 antigravity.google* 地址，
+ * 避免与本机 WSL agy 实例冲突或产生无意义的后台弹窗抓取失败。
+ */
+export function resolveSweepUrls(cfg) {
+  const raw = Array.isArray(cfg?.targetUrls) && cfg.targetUrls.length > 0
+    ? cfg.targetUrls
+    : DEFAULT_HUB_CONFIG.targetUrls;
+  if (cfg?.captureAntigravityWeb) {
+    return [...raw];
+  }
+  const filtered = raw.filter((u) => !/^https?:\/\/[^/]*antigravity\.google/i.test(String(u || '')));
+  return filtered.length > 0 ? filtered : [...DEFAULT_HUB_CONFIG.targetUrls];
 }
 
 /**

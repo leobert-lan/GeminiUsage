@@ -308,3 +308,96 @@ func TestApplyReport_StalePreservesOldValuesAndRecoversOnFresh(t *testing.T) {
 		t.Fatalf("expected LastSyncedAt updated to %q, got %q", t3.Format(time.RFC3339), acc3.Coding.LastSyncedAt)
 	}
 }
+
+func TestApplyReport_CLIAuthoritativeGuardIgnoresStaleWebReport(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	freshTrue := true
+	freshFalse := false
+
+	// 1. WSL agy CLI reports authoritative fresh coding quota
+	c5h, cw := 91, 88
+	acc1, _, err := st.ApplyReport(model.ReportRequest{
+		NodeID:        "wsl_leo",
+		NodeLabel:     "WSL · leobert.lan93",
+		CollectorType: "wsl_agy",
+		Account:       model.ReportAccountInput{Email: "leobert.lan93@gmail.com", Tier: "ai_pro"},
+		Coding: &model.ReportCodingInput{
+			RemainingPct:       &c5h,
+			WeeklyRemainingPct: &cw,
+			Source:             "agy_cli",
+			Fresh:              &freshTrue,
+			FreshStatus:        "fresh",
+		},
+	}, t0)
+	if err != nil {
+		t.Fatalf("cli report: %v", err)
+	}
+	if acc1.Coding.Source != "agy_cli" || acc1.Coding.Stale || acc1.Coding.RemainingPct != 91 {
+		t.Fatalf("unexpected cli state: %+v", acc1.Coding)
+	}
+
+	// 2. Legacy Chrome extension sends stale antigravity_web error + fresh Flow video credits
+	t1 := t0.Add(15 * time.Minute)
+	vidRem := 1050
+	acc2, _, err := st.ApplyReport(model.ReportRequest{
+		NodeID:        "pc_6rxado",
+		CollectorType: "chrome_extension",
+		Account:       model.ReportAccountInput{Email: "leobert.lan93@gmail.com"},
+		Coding: &model.ReportCodingInput{
+			Source:      "antigravity_web",
+			Fresh:       &freshFalse,
+			FreshStatus: "no_panel",
+			StaleReason: "未找到 Antigravity 额度面板",
+		},
+		Video: &model.ReportVideoInput{
+			Remaining: &vidRem,
+			ResetDate: "2027-01-09",
+			Source:    "flow_web",
+		},
+	}, t1)
+	if err != nil {
+		t.Fatalf("chrome report: %v", err)
+	}
+	// Coding quota must remain fresh & untouched by stale web report
+	if acc2.Coding.Stale || acc2.Coding.RemainingPct != 91 || acc2.Coding.WeeklyRemainingPct != 88 || acc2.Coding.Source != "agy_cli" {
+		t.Fatalf("stale web report must not pollute authoritative agy_cli quota: %+v", acc2.Coding)
+	}
+	// Video credits from Flow must still merge cleanly
+	if acc2.Video.Remaining != 1050 || acc2.Video.ResetDate != "2027-01-09" {
+		t.Fatalf("expected Flow video credits merged cleanly, got %+v", acc2.Video)
+	}
+}
+
+func TestSyncWSLNodes_RegistersAndCleansDisabledProfiles(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	cfg := model.WSLSettings{
+		Enabled: true,
+		Distro:  "GeminiAgyWSL",
+		Profiles: []model.WSLProfile{
+			{ID: "leo", Email: "leobert.lan93@gmail.com", Label: "leo", Enabled: true},
+			{ID: "bob", Email: "boblan9212@gmail.com", Label: "bob", Enabled: false},
+		},
+	}
+	st.SyncWSLNodes(cfg, t0)
+	_, nodes := st.Snapshot(t0)
+	if len(nodes) != 1 || nodes[0].NodeID != "wsl_leo" || nodes[0].CollectorType != "wsl_agy" || !nodes[0].Online {
+		t.Fatalf("expected 1 active wsl_leo node, got %+v", nodes)
+	}
+
+	// Disabling WSL cleans up wsl_agy nodes
+	cfg.Enabled = false
+	st.SyncWSLNodes(cfg, t0.Add(time.Minute))
+	_, nodes2 := st.Snapshot(t0.Add(time.Minute))
+	if len(nodes2) != 0 {
+		t.Fatalf("expected wsl nodes removed when disabled, got %+v", nodes2)
+	}
+}

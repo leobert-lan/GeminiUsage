@@ -2,7 +2,7 @@
 
 面向拥有多个 Google AI One 账号的轻量个人额度查账与调度工具。采用**本机单二进制总端 + QQ 官方机器人单聊（C2C）交互控制台 + Chrome 多 Profile 采集扩展**的极简架构，零外部依赖、零跨网轮询、手机无需开网页即可随时查余额与触发实时刷新。
 
-## 系统架构（Windows 单机 + QQ 官方单聊交互）
+## 系统架构（Windows 单机 + 本地 WSL2 受控实例 + QQ 官方单聊）
 
 ```text
 [手机 QQ 单聊（底部常驻菜单 + Markdown 额度卡片 + 快捷按钮）]
@@ -10,14 +10,13 @@
         │ 腾讯官方 WSS 长连接 + API v2（免公网 IP / 免域名 / 免小号）
         ▼
 [本机 Go 总端 · 127.0.0.1:8787（单文件静态二进制，零外部依赖）]
+  ├── internal/wslagy  # 直驱本地无头 WSL2 (GeminiAgyWSL) 多账号官方 agy usage --json
   ├── internal/qqbot   # OAuth2 换票 + RFC 6455 WSS + Markdown/按钮降级 + 底部菜单
-  ├── internal/server  # SSE 瞬时唤醒 (/api/events/stream) + ChatOps + 嵌入式设置页
+  ├── internal/server  # WSL 并发刷新 + SSE 唤醒 + ChatOps + 嵌入式设置页
   ├── internal/advisor # 双限额数学推荐引擎（5H 短窗 + 周池余量 + AI 点数清零紧迫度）
-  └── internal/store   # 并发安全原子落盘 hub-state.json
-        ▲
-        │ 纯本机 127.0.0.1 SSE 长连接（0 外网流量，<50ms 唤醒采集）
-        ▼
-[本机 Chrome 扩展 (Manifest V3 · 多个独立 Profile 隔离各 Google 登录态)]
+  └── internal/store   # 并发安全原子落盘 hub-state.json（CLI 权威来源保护）
+        ├──▶ [本地无头 WSL2: GeminiAgyWSL]  # 独立 HOME 隔离多账号 OAuth，专采 Antigravity 编程双额度
+        └──▶ [本机 Chrome 扩展 (可选低频)]   # 默认仅采集 Google Flow / Google One 视频积分，不阻塞 QQ 刷新
 ```
 
 ## 仓库目录结构

@@ -240,12 +240,54 @@ type SentinelSettings struct {
 	FeedURLs        []string `json:"feedUrls"`
 }
 
+// WSLProfile 描述一个隔离在本地 WSL2 发行版中的官方 agy CLI 受控账号实例。
+// 每个账号独占一个 Linux HOME 目录（<ProfilesRoot>/<ID>），
+// 在无桌面钥匙串守护进程的无头 Linux 环境下，agy 会自动将 OAuth 凭据落盘到 $HOME/.gemini/。
+type WSLProfile struct {
+	ID              string `json:"id"`                        // 仅含字母、数字、下划线或连字符，如 "leo"
+	Label           string `json:"label,omitempty"`           // 账号展示别名，留空默认取邮箱前缀
+	Email           string `json:"email"`                     // Google 邮箱，用于与 Flow 视频积分合并到同一账号
+	Tier            string `json:"tier,omitempty"`            // "ai_pro" | "ai_ultra" | "free"
+	BillingResetDay int    `json:"billingResetDay,omitempty"` // 账单清零日（0 表示未指定）
+	Enabled         bool   `json:"enabled"`                   // 是否参与定时与远程刷新
+}
+
+// WSLSettings 控制 Go 总端直接驱动本机 WSL2 内官方 agy CLI 采集 Antigravity 编程额度的行为。
+//
+// 典型配置样例：
+//
+//	{
+//	  "enabled": true,
+//	  "distro": "GeminiAgyWSL",
+//	  "binaryPath": "/usr/local/bin/agy",
+//	  "profilesRoot": "/var/lib/agy-profiles",
+//	  "intervalMinutes": 60,
+//	  "activeStartHour": 8,
+//	  "activeEndHour": 22,
+//	  "timeoutSeconds": 35,
+//	  "profiles": [
+//	    {"id": "leo", "email": "leobert.lan93@gmail.com", "label": "leobert.lan93", "tier": "ai_pro", "enabled": true}
+//	  ]
+//	}
+type WSLSettings struct {
+	Enabled         bool         `json:"enabled"`
+	Distro          string       `json:"distro"`
+	BinaryPath      string       `json:"binaryPath"`
+	ProfilesRoot    string       `json:"profilesRoot"`
+	IntervalMinutes int          `json:"intervalMinutes"` // 自动刷新间隔（分钟）；0 表示仅按需/QQ 触发
+	ActiveStartHour int          `json:"activeStartHour"` // 自动刷新活跃开始小时 [0..23]
+	ActiveEndHour   int          `json:"activeEndHour"`   // 自动刷新活跃结束小时 [1..24]
+	TimeoutSeconds  int          `json:"timeoutSeconds"`  // 单账号 agy usage 超时（秒）
+	Profiles        []WSLProfile `json:"profiles"`
+}
+
 type Settings struct {
 	VeoLiteCost       int              `json:"veoLiteCost"`
 	VeoQualityCost    int              `json:"veoQualityCost"`
 	ExpiryWarningDays int              `json:"expiryWarningDays"`
 	Notify            NotifySettings   `json:"notify"`
 	Sentinel          SentinelSettings `json:"sentinel"`
+	WSL               WSLSettings      `json:"wsl"`
 }
 
 type StoreData struct {
@@ -321,6 +363,17 @@ func DefaultSettings() Settings {
 			Enabled:         false,
 			IntervalMinutes: 30,
 			FeedURLs:        []string{},
+		},
+		WSL: WSLSettings{
+			Enabled:         false,
+			Distro:          "GeminiAgyWSL",
+			BinaryPath:      "/usr/local/bin/agy",
+			ProfilesRoot:    "/var/lib/agy-profiles",
+			IntervalMinutes: 60,
+			ActiveStartHour: 8,
+			ActiveEndHour:   22,
+			TimeoutSeconds:  35,
+			Profiles:        []WSLProfile{},
 		},
 	}
 }

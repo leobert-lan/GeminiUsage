@@ -43,6 +43,9 @@ func main() {
 	// Outbound official QQ Bot API v2 WebSocket gateway supervisor (hot-reloads on settings save)
 	go srv.StartQQBot(ctx)
 
+	// Local headless WSL2 official agy CLI multi-account quota collector & heartbeat loop
+	go srv.StartWSLCollector(ctx)
+
 	// Background quota-reset public RSS sentinel loop
 	go func() {
 		// Initial check 5 seconds after boot

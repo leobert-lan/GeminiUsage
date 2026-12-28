@@ -5,7 +5,38 @@ import {
   computeNextScheduledRun,
   isWithinActiveWindow,
   normalizeHubConfig,
+  resolveSweepUrls,
 } from '../src/hubClient.js';
+
+test('default config uses Flow-only sweep and filters legacy antigravity URLs unless opted in', () => {
+  const def = normalizeHubConfig({});
+  assert.equal(def.captureAntigravityWeb, false);
+  assert.deepEqual(resolveSweepUrls(def), [
+    'https://labs.google/fx/tools/flow',
+    'https://one.google.com/ai/activity',
+  ]);
+
+  const legacy = normalizeHubConfig({
+    targetUrls: [
+      'https://antigravity.google.com',
+      'https://one.google.com/ai/activity',
+      'https://labs.google/fx/tools/flow',
+    ],
+  });
+  assert.deepEqual(resolveSweepUrls(legacy), [
+    'https://one.google.com/ai/activity',
+    'https://labs.google/fx/tools/flow',
+  ]);
+
+  const optedIn = normalizeHubConfig({
+    captureAntigravityWeb: true,
+    targetUrls: ['https://antigravity.google.com', 'https://labs.google/fx/tools/flow'],
+  });
+  assert.deepEqual(resolveSweepUrls(optedIn), [
+    'https://antigravity.google.com',
+    'https://labs.google/fx/tools/flow',
+  ]);
+});
 
 test('default active window is 08:00 to 22:00', () => {
   const cfg = normalizeHubConfig({});

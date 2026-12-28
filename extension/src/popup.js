@@ -46,6 +46,7 @@ function readForm(prev) {
     nodeLabel: $('cNodeLabel').value.trim(),
     accountLabel: $('cAccLabel').value.trim(),
     accountEmail: $('cEmail').value.trim().toLowerCase(),
+    captureAntigravityWeb: $('cCaptureAgy').value === 'true',
     targetUrls: $('cUrls').value
       .split('\n')
       .map((s) => s.trim())
@@ -110,8 +111,9 @@ async function render() {
   $('btnOpenHub').onclick = () => chrome.tabs.create({ url: cfg.hubUrl });
 
   const pad2 = (n) => String(n).padStart(2, '0');
+  const modeLabel = cfg.captureAntigravityWeb ? '网页全量' : 'Flow 积分';
   $('nodeBanner').textContent = connected
-    ? `已接入 ${cfg.hubUrl} · 每 ${cfg.intervalHours}h (${pad2(cfg.activeStartHour)}:00–${pad2(cfg.activeEndHour)}:00)`
+    ? `已接入 ${cfg.hubUrl} · ${modeLabel} · 每 ${cfg.intervalHours}h (${pad2(cfg.activeStartHour)}:00–${pad2(cfg.activeEndHour)}:00)`
     : '未接入总端，请先切换到「配置」填写总端地址';
 
   // Populate config form
@@ -125,6 +127,7 @@ async function render() {
   $('cNodeLabel').value = cfg.nodeLabel || '';
   $('cAccLabel').value = cfg.accountLabel || '';
   $('cEmail').value = cfg.accountEmail || '';
+  $('cCaptureAgy').value = String(Boolean(cfg.captureAntigravityWeb));
   $('cUrls').value = (cfg.targetUrls || []).join('\n');
 
   if (!last) return;

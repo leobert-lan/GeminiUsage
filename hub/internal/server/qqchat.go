@@ -11,18 +11,20 @@ import (
 	"gemini-usage-hub/internal/model"
 	"gemini-usage-hub/internal/qqbot"
 	"gemini-usage-hub/internal/sentinel"
+	"gemini-usage-hub/internal/wslagy"
 )
 
 type qqRefreshWaiter struct {
-	commandID     string
-	scene         string
-	openID        string
-	msgID         string
-	nextSeq       int
-	expectedNodes int
-	reportedNodes map[string]bool
-	staleNodes    map[string]bool
-	reportCh      chan struct{}
+	commandID      string
+	scene          string
+	openID         string
+	msgID          string
+	nextSeq        int
+	expectedNodes  int
+	onlyNodePrefix string // 若非空（如 "wsl_"），仅等待匹配的 WSL 实例回报，绝不被慢速/离线 Chrome 扩展阻塞
+	reportedNodes  map[string]bool
+	staleNodes     map[string]bool
+	reportCh       chan struct{}
 }
 
 func (s *Server) qqBotGatewayConfig() qqbot.GatewayConfig {
@@ -164,11 +166,15 @@ func (s *Server) HandleQQBotMessage(ctx context.Context, msg qqbot.InboundMessag
 
 func (s *Server) handleQQRefreshCommand(ctx context.Context, cfg model.QQBotConfig, msg qqbot.InboundMessage) {
 	now := s.Now()
+	s.syncWSLNodesNow()
 	_, nodes := s.Store.Snapshot(now)
 	online := countOnline(nodes)
-	if online == 0 {
+	wslCfg := s.Store.Settings().WSL
+	wslExpected := len(wslagy.MatchingProfiles(wslCfg, "all"))
+
+	if wslExpected == 0 && online == 0 {
 		md, plain := s.formatQQQuotaCard(now, "当前无在线采集节点（缓存快照）")
-		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, md, plain+"\n\n提示：请确认本机 Chrome Profile 窗口已打开且扩展开关已开启。", true)
+		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, md, plain+"\n\n提示：请启用本机 WSL 实例，或确认 Chrome Profile 窗口已打开且扩展已开启。", true)
 		return
 	}
 
@@ -178,28 +184,40 @@ func (s *Server) handleQQRefreshCommand(ctx context.Context, cfg model.QQBotConf
 		return
 	}
 
-	wokeLive := s.BroadcastCommand(cmd)
-	s.registerQQRefreshWaiter(cmd.ID, msg, online)
-	log.Printf("[qqbot] refresh queued: cmd=%s expectedNodes=%d wokeLiveSSE=%d", cmd.ID, online, wokeLive)
+	// 若已启用 WSL 受控实例，先注册只关注 WSL 节点前缀的 waiter，避免异步 Chrome Flow 节点拖慢或干扰 QQ 实时回执。
+	if wslExpected > 0 {
+		s.registerQQRefreshWaiter(cmd.ID, msg, wslExpected, wslagy.NodeIDPrefix)
+	} else {
+		s.registerQQRefreshWaiter(cmd.ID, msg, online, "")
+	}
 
-	ackText := fmt.Sprintf("已向 %d 个在线节点下发采集指令，等待回报中（约 1 分钟内返回）...", online)
-	if wokeLive > 0 {
+	wslTriggered := s.TriggerWSLRefreshAsync("all", cmd.ID, "qq_bot")
+	wokeLive := s.BroadcastCommand(cmd)
+	log.Printf("[qqbot] refresh queued: cmd=%s wslTriggered=%d onlineNodes=%d wokeLiveSSE=%d", cmd.ID, wslTriggered, online, wokeLive)
+
+	var ackText string
+	if wslTriggered > 0 {
+		ackText = fmt.Sprintf("正在通过本机 WSL 并发查询 %d 个 Antigravity 实例，通常 2–6 秒内返回最新看板...", wslTriggered)
+	} else if wokeLive > 0 {
 		ackText = fmt.Sprintf("已实时唤醒 %d 个本机 Chrome 节点开始采集，通常 10–25 秒内返回最新看板...", wokeLive)
+	} else {
+		ackText = fmt.Sprintf("已向 %d 个在线节点下发采集指令，等待回报中（约 1 分钟内返回）...", online)
 	}
 	s.replyQQText(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, ackText)
 }
 
-func (s *Server) registerQQRefreshWaiter(commandID string, msg qqbot.InboundMessage, expectedNodes int) {
+func (s *Server) registerQQRefreshWaiter(commandID string, msg qqbot.InboundMessage, expectedNodes int, onlyNodePrefix string) {
 	w := &qqRefreshWaiter{
-		commandID:     commandID,
-		scene:         msg.Scene,
-		openID:        msg.OpenID,
-		msgID:         msg.MsgID,
-		nextSeq:       2, // Passive reply #1 was the immediate ack; follow-up uses seq=2.
-		expectedNodes: expectedNodes,
-		reportedNodes: make(map[string]bool),
-		staleNodes:    make(map[string]bool),
-		reportCh:      make(chan struct{}, 1),
+		commandID:      commandID,
+		scene:          msg.Scene,
+		openID:         msg.OpenID,
+		msgID:          msg.MsgID,
+		nextSeq:        2, // Passive reply #1 was the immediate ack; follow-up uses seq=2.
+		expectedNodes:  expectedNodes,
+		onlyNodePrefix: onlyNodePrefix,
+		reportedNodes:  make(map[string]bool),
+		staleNodes:     make(map[string]bool),
+		reportCh:       make(chan struct{}, 1),
 	}
 
 	s.qqWaitMu.Lock()
@@ -293,6 +311,10 @@ func (s *Server) notifyQQRefreshReport(commandID, nodeID string, stale bool) boo
 	if ok {
 		if nodeID == "" {
 			nodeID = "unknown"
+		}
+		if w.onlyNodePrefix != "" && !strings.HasPrefix(nodeID, w.onlyNodePrefix) {
+			s.qqWaitMu.Unlock()
+			return true
 		}
 		w.reportedNodes[nodeID] = true
 		if stale {
@@ -521,6 +543,7 @@ func (s *Server) formatQQQuotaCard(now time.Time, banner string) (md string, pla
 }
 
 func (s *Server) formatQQNodesCard(now time.Time) (md string, plain string) {
+	s.syncWSLNodesNow()
 	_, nodes := s.Store.Snapshot(now)
 	online := countOnline(nodes)
 
@@ -530,8 +553,8 @@ func (s *Server) formatQQNodesCard(now time.Time) (md string, plain string) {
 	plB.WriteString(fmt.Sprintf("采集节点状态 (%s)：在线 %d / %d 台", now.Local().Format("15:04"), online, len(nodes)))
 
 	if len(nodes) == 0 {
-		mdB.WriteString("\n尚未接入任何 Chrome 扩展节点。")
-		plB.WriteString("\n尚未接入任何 Chrome 扩展节点。")
+		mdB.WriteString("\n尚未接入任何 WSL 实例或 Chrome 扩展节点。")
+		plB.WriteString("\n尚未接入任何 WSL 实例或 Chrome 扩展节点。")
 		return mdB.String(), plB.String()
 	}
 
@@ -540,6 +563,10 @@ func (s *Server) formatQQNodesCard(now time.Time) (md string, plain string) {
 		state := "离线"
 		if n.Online {
 			state = "在线"
+		}
+		roleTag := "Chrome·Flow"
+		if n.CollectorType == wslagy.CollectorTypeWSL {
+			roleTag = "WSL·Antigravity"
 		}
 		name := n.Label
 		if name == "" {
@@ -553,8 +580,8 @@ func (s *Server) formatQQNodesCard(now time.Time) (md string, plain string) {
 		if n.LastStatus == "warn" && n.LastMessage != "" {
 			warnSuffix = " · ⚠️ " + n.LastMessage
 		}
-		mdB.WriteString(fmt.Sprintf("\n- **%s**（%s）· %s%s", name, state, email, warnSuffix))
-		plB.WriteString(fmt.Sprintf("\n· %s [%s] %s%s", name, state, email, warnSuffix))
+		mdB.WriteString(fmt.Sprintf("\n- **%s**（%s · `%s`）· %s%s", name, state, roleTag, email, warnSuffix))
+		plB.WriteString(fmt.Sprintf("\n· %s [%s/%s] %s%s", name, state, roleTag, email, warnSuffix))
 	}
 	return strings.TrimSpace(mdB.String()), strings.TrimSpace(plB.String())
 }

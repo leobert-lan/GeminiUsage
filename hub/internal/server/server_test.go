@@ -17,6 +17,7 @@ import (
 	"gemini-usage-hub/internal/notify"
 	"gemini-usage-hub/internal/qqbot"
 	"gemini-usage-hub/internal/store"
+	"gemini-usage-hub/internal/wslagy"
 )
 
 func TestServer_EndToEndRemoteTriggerReportAndETagCache(t *testing.T) {
@@ -533,5 +534,81 @@ func TestServer_StaleReportPreservesCacheAndAnnotatesQQCard(t *testing.T) {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("expected QQ plain text to contain %q, got:\n%s", want, plain)
 		}
+	}
+}
+
+type fakeWSLExec struct {
+	mu     sync.Mutex
+	calls  [][]string
+	handle func(distro string, args []string) wslagy.ExecResult
+}
+
+func (f *fakeWSLExec) Run(_ context.Context, distro string, args ...string) wslagy.ExecResult {
+	f.mu.Lock()
+	cp := append([]string(nil), args...)
+	f.calls = append(f.calls, cp)
+	f.mu.Unlock()
+	return f.handle(distro, args)
+}
+
+func TestServer_WSLTriggerAndStatusFlow(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "hub.json"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	srv, err := New(st, nil, nil, "")
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	srv.Now = func() time.Time { return now }
+
+	fake := &fakeWSLExec{
+		handle: func(_ string, args []string) wslagy.ExecResult {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "--version") {
+				return wslagy.ExecResult{Stdout: "1.6.4"}
+			}
+			if strings.Contains(joined, "login --status") {
+				return wslagy.ExecResult{Stdout: "Signed in as leobert.lan93@gmail.com"}
+			}
+			return wslagy.ExecResult{
+				Stdout: `{"quotas":[{"modelGroup":"Gemini Models","limit":"5h","remainingPercentage":88,"resetTime":"2026-12-28T14:30:00Z"},{"modelGroup":"Gemini Models","limit":"weekly","remainingPercentage":74,"resetTime":"2026-12-31T08:00:00Z"}]}`,
+			}
+		},
+	}
+	srv.WSL = wslagy.NewRunner(fake)
+	srv.WSL.Now = func() time.Time { return now }
+
+	cfg := st.Settings()
+	cfg.WSL.Enabled = true
+	cfg.WSL.Distro = "GeminiAgyWSL"
+	cfg.WSL.Profiles = []model.WSLProfile{
+		{ID: "leo", Email: "leobert.lan93@gmail.com", Label: "leo", Tier: "ai_pro", Enabled: true},
+	}
+	if err := st.UpdateSettings(cfg, now); err != nil {
+		t.Fatalf("update settings: %v", err)
+	}
+
+	// 1. Diagnose API checks distro, version, and profile auth
+	recStat := httptest.NewRecorder()
+	srv.ServeHTTP(recStat, httptest.NewRequest(http.MethodGet, "/api/wsl/status", nil))
+	if recStat.Code != http.StatusOK || !strings.Contains(recStat.Body.String(), `"agyVersion":"1.6.4"`) || !strings.Contains(recStat.Body.String(), `"authenticated":true`) {
+		t.Fatalf("unexpected wsl status: %d %s", recStat.Code, recStat.Body.String())
+	}
+
+	// 2. Direct synchronous WSL refresh updates store deterministically
+	recRef := httptest.NewRecorder()
+	srv.ServeHTTP(recRef, httptest.NewRequest(http.MethodPost, "/api/wsl/refresh", bytes.NewBufferString(`{"targetNodeId":"all"}`)))
+	if recRef.Code != http.StatusOK || !strings.Contains(recRef.Body.String(), `"freshCount":1`) {
+		t.Fatalf("unexpected wsl refresh: %d %s", recRef.Code, recRef.Body.String())
+	}
+
+	snap, nodes := st.Snapshot(now)
+	if len(snap.Accounts) != 1 || snap.Accounts[0].Coding.RemainingPct != 88 || snap.Accounts[0].Coding.WeeklyRemainingPct != 74 || snap.Accounts[0].Coding.Source != "agy_cli" {
+		t.Fatalf("unexpected account after wsl refresh: %+v", snap.Accounts)
+	}
+	if len(nodes) != 1 || nodes[0].NodeID != "wsl_leo" || nodes[0].CollectorType != "wsl_agy" || !nodes[0].Online {
+		t.Fatalf("unexpected wsl node after refresh: %+v", nodes)
 	}
 }

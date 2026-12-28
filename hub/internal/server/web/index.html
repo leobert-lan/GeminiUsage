@@ -100,14 +100,35 @@
     </div>
   </div>
 
-  <!-- 推送通知设置弹窗 -->
+  <!-- 系统与采集设置弹窗 -->
   <div id="cfgModal" class="modal hidden" role="dialog" aria-modal="true">
-    <div class="sheet">
+    <div class="sheet sheet-wide">
       <div class="sheet-head">
-        <h3>推送通知设置</h3>
+        <h3>采集与推送设置</h3>
         <button id="btnCloseCfg" class="btn icon sm" type="button" aria-label="关闭">✕</button>
       </div>
       <form id="cfgForm" class="form-grid">
+        <div class="subpanel full">
+          <div class="row between">
+            <span class="sublabel">本地 WSL 受控实例（Antigravity 官方 CLI · 确定性 JSON）</span>
+            <span id="wslStatusBadge" class="qq-status">未检测</span>
+          </div>
+          <div id="wslStatusDetail" class="muted xs" style="margin-top:4px">启用后由本机 WSL2 内官方 agy 直接查询编程双额度；Chrome 扩展仅负责低频采集 Flow 视频积分。</div>
+        </div>
+        <label class="chk full"><input id="cWslOn" type="checkbox" /> 启用 WSL 受控实例采集 Antigravity 编程额度</label>
+        <label>WSL 发行版名称<input id="cWslDistro" placeholder="GeminiAgyWSL" /></label>
+        <label>自动定时刷新（分钟，0=仅手动/QQ）<input id="cWslInterval" type="number" min="0" max="1440" value="60" /></label>
+        <label>活跃开始（时）<input id="cWslStartHour" type="number" min="0" max="23" value="8" /></label>
+        <label>活跃结束（时）<input id="cWslEndHour" type="number" min="1" max="24" value="22" /></label>
+        <label class="full">WSL 账号实例列表（每行一个：<code>id | email | 别名 | 套餐</code>）
+          <textarea id="cWslProfiles" rows="4" placeholder="leo | leobert.lan93@gmail.com | leobert.lan93 | ai_pro&#10;bob | boblan9212@gmail.com | boblan9212 | ai_pro&#10;evan | evan.lan0222@gmail.com | evan.lan0222 | ai_pro"></textarea>
+        </label>
+        <div class="full row">
+          <button type="button" id="btnCheckWsl" class="btn sm">检测 WSL 状态</button>
+          <button type="button" id="btnRefreshWsl" class="btn sm">立即测试采集</button>
+          <span class="muted xs">首次登录请运行：<code>.\hub\scripts\wsl-agy.ps1 login &lt;id&gt;</code></span>
+        </div>
+
         <label class="full">Bark 推送地址（iOS）<input id="cBarkUrl" placeholder="https://api.day.app/你的Key" /></label>
         <label class="chk"><input id="cBarkOn" type="checkbox" /> 启用 Bark</label>
         <label class="chk"><input id="cNtfyOn" type="checkbox" /> 启用 ntfy</label>

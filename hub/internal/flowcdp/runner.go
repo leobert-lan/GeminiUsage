@@ -147,7 +147,7 @@ func (r *Runner) Diagnose(cfg model.FlowSettings, profiles []model.WSLProfile) R
 		Profiles:    make([]ProfileStatus, 0, len(profiles)),
 	}
 	if chromePath == "" {
-		st.Error = "未在本机检测到 Chrome / Edge 可执行文件，请在设置中指定 Chrome 路径"
+		st.Error = "未检测到 Chrome / Edge，请指定浏览器路径"
 	} else if info, err := os.Stat(chromePath); err != nil || info.IsDir() {
 		st.Error = fmt.Sprintf("指定的浏览器路径无效：%s", chromePath)
 	} else {
@@ -214,7 +214,7 @@ func (r *Runner) executeRefreshProfile(ctx context.Context, cfg model.FlowSettin
 			OK:         false,
 			NeedsLogin: true,
 			DurationMs: r.Now().Sub(start).Milliseconds(),
-			Message:    fmt.Sprintf("Flow 浏览器目录尚未初始化，请运行 flow-browser.ps1 login %s", p.ID),
+			Message:    fmt.Sprintf("账号未登录，请运行 flow-browser.ps1 login %s", p.ID),
 		}
 	}
 
@@ -237,7 +237,7 @@ func (r *Runner) executeRefreshProfile(ctx context.Context, cfg model.FlowSettin
 			Profile:    p,
 			OK:         false,
 			DurationMs: durMs,
-			Message:    fmt.Sprintf("Flow CDP 采集异常：%v", err),
+			Message:    fmt.Sprintf("Flow 采集失败：%v", err),
 		}
 	}
 
@@ -245,7 +245,7 @@ func (r *Runner) executeRefreshProfile(ctx context.Context, cfg model.FlowSettin
 	if !parsed.OK {
 		msg := parsed.Reason
 		if parsed.NeedsLogin {
-			msg = fmt.Sprintf("Flow 网页未登录，请运行 flow-browser.ps1 login %s", p.ID)
+			msg = fmt.Sprintf("账号未登录，请运行 flow-browser.ps1 login %s", p.ID)
 		}
 		return ProfileRefreshResult{
 			Profile:    p,

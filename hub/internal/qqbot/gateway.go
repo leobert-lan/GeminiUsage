@@ -461,10 +461,10 @@ func (r *Runner) runOnce(
 					defer cancel()
 					if err := r.Client.SetC2CMenu(menuCtx, c.APIBaseURL, c.AppID, c.AppSecret, DefaultC2CMenuItems()); err != nil {
 						r.logf("c2c menu auto-sync skipped/failed: %v", err)
-						r.SetMenuStatus("未开通或受限：" + err.Error())
+						r.SetMenuStatus("菜单受限：" + err.Error())
 					} else {
 						r.logf("c2c bottom menu synced (查额度 / 实时刷新 / 更多)")
-						r.SetMenuStatus("已同步（查额度 / 实时刷新 / 更多）")
+						r.SetMenuStatus("菜单已同步")
 					}
 				}(cfg)
 			case "RESUMED":

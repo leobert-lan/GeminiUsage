@@ -73,12 +73,12 @@ func (s *Server) SyncQQBotMenu(ctx context.Context) error {
 	err := s.Notifier.QQBot.SetC2CMenu(ctx, cfg.APIBaseURL, cfg.AppID, cfg.AppSecret, qqbot.DefaultC2CMenuItems())
 	if err != nil {
 		if s.QQBot != nil {
-			s.QQBot.SetMenuStatus("同步失败：" + err.Error())
+			s.QQBot.SetMenuStatus("菜单同步失败：" + err.Error())
 		}
 		return err
 	}
 	if s.QQBot != nil {
-		s.QQBot.SetMenuStatus("已同步（查额度 / 实时刷新 / 更多）")
+		s.QQBot.SetMenuStatus("菜单已同步")
 	}
 	return nil
 }
@@ -107,7 +107,7 @@ func (s *Server) HandleQQBotMessage(ctx context.Context, msg qqbot.InboundMessag
 			if bound {
 				s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
 					"### 绑定成功\n\n> 已将当前会话设为 **GeminiUsage** 专属控制台。\n\n直接使用下方按钮或底部菜单即可操作。",
-					"绑定成功！已将当前会话设为 GeminiUsage 专属控制台。\n发送「额度」查快照，「刷新」唤醒本机采集，「节点」看在线浏览器，「帮助」看指令。",
+					"绑定成功！已将当前会话设为 GeminiUsage 专属控制台。\n发送「额度」查快照，「刷新」触发本机采集，「节点」看在线节点，「帮助」看指令。",
 					true,
 				)
 				return
@@ -463,8 +463,8 @@ func (s *Server) formatQQQuotaCard(now time.Time, banner string) (md string, pla
 
 	ranked := plan.CodingPlan.Ranking
 	if len(ranked) == 0 {
-		mdB.WriteString("\n尚无账号快照，请在 Chrome 扩展中执行一次采集。")
-		plB.WriteString("\n\n尚无账号快照，请在 Chrome 扩展中执行一次采集。")
+		mdB.WriteString("\n暂无账号数据。")
+		plB.WriteString("\n\n暂无账号数据。")
 		return mdB.String(), plB.String()
 	}
 

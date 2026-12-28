@@ -362,10 +362,10 @@ func (r *Runner) executeRefreshProfile(ctx context.Context, cfg model.WSLSetting
 		freshFalse := false
 		reason := parsed.ErrorReason
 		if reason == "" {
-			reason = "WSL agy usage 未返回有效额度"
+			reason = "未获取到有效额度"
 		}
 		if parsed.NeedsLogin {
-			reason = fmt.Sprintf("WSL 实例未登录，请运行 wsl-agy.ps1 login %s", p.ID)
+			reason = fmt.Sprintf("账号未登录，请运行 wsl-agy.ps1 login %s", p.ID)
 		}
 		baseReport.Coding = &model.ReportCodingInput{
 			Source:      SourceAgyCLI,
@@ -404,7 +404,7 @@ func (r *Runner) executeRefreshProfile(ctx context.Context, cfg model.WSLSetting
 		Report:     baseReport,
 		Fresh:      true,
 		DurationMs: durMs,
-		Message:    fmt.Sprintf("WSL agy 同步成功 (%dms)", durMs),
+		Message:    fmt.Sprintf("同步成功 (%dms)", durMs),
 	}
 }
 

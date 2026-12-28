@@ -542,7 +542,7 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 	node.LastSeenAt = nowStr
 	node.LastReportAt = nowStr
 	node.LastStatus = "ok"
-	node.LastMessage = "上报成功"
+	node.LastMessage = "已同步"
 
 	// 2. Match existing account by ID or Email
 	idx := -1
@@ -664,7 +664,7 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 				acc.Coding.Source = req.Coding.Source
 			}
 			node.LastStatus = "warn"
-			node.LastMessage = truncateRunes("采集失败（保留缓存）："+reason, 96)
+			node.LastMessage = truncateRunes("采集失败："+reason, 96)
 		} else {
 			if req.Coding.WindowHours > 0 {
 				acc.Coding.WindowHours = req.Coding.WindowHours
@@ -759,7 +759,7 @@ func (s *Store) ApplyReport(req model.ReportRequest, now time.Time) (model.Accou
 		if codingStaleReport && !ignoreStaleWebOverCLI {
 			s.ackCommandLocked(req.CommandID, nodeID, "warn", node.LastMessage)
 		} else {
-			s.ackCommandLocked(req.CommandID, nodeID, "done", "上报已完成")
+			s.ackCommandLocked(req.CommandID, nodeID, "done", "已同步")
 		}
 	}
 
@@ -852,7 +852,7 @@ func (s *Store) SyncWSLNodes(cfg model.WSLSettings, now time.Time) {
 					NodeID:        nodeID,
 					CollectorType: "wsl_agy",
 					LastStatus:    "ok",
-					LastMessage:   "WSL 受控实例就绪",
+					LastMessage:   "就绪",
 				}
 				s.data.Nodes[nodeID] = node
 			}

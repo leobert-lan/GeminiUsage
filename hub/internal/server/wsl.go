@@ -152,7 +152,7 @@ func (s *Server) handleWSLRefresh(w http.ResponseWriter, r *http.Request) {
 	if !cfg.Enabled {
 		writeJSON(w, r, http.StatusBadRequest, map[string]any{
 			"ok":    false,
-			"error": "WSL 采集尚未启用，请先在设置中启用并配置账号实例",
+			"error": "请先启用编程额度采集",
 		})
 		return
 	}
@@ -160,7 +160,7 @@ func (s *Server) handleWSLRefresh(w http.ResponseWriter, r *http.Request) {
 	if len(targets) == 0 {
 		writeJSON(w, r, http.StatusBadRequest, map[string]any{
 			"ok":    false,
-			"error": fmt.Sprintf("未找到匹配的已启用 WSL 实例 (%s)", req.TargetNodeID),
+			"error": fmt.Sprintf("未找到账号 (%s)", req.TargetNodeID),
 		})
 		return
 	}

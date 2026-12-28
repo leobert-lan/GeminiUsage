@@ -519,8 +519,8 @@ func BuildPlan(accounts []model.Account, now time.Time, settings model.Settings,
 		suggestions = append(suggestions, Suggestion{
 			Level:    "info",
 			Category: "onboarding",
-			Title:    "尚无账号快照",
-			Detail:   "在常开电脑的 Chrome Profile 中填好本服务 Tailscale 地址并上报，或点击下方手动添加账号。",
+			Title:    "暂无账号",
+			Detail:   "请先配置采集或手动添加账号。",
 		})
 	} else {
 		if bestCoding != nil {

@@ -152,14 +152,14 @@ func (s *Server) handleFlowRefresh(w http.ResponseWriter, r *http.Request) {
 	if !settings.Flow.Enabled {
 		writeJSON(w, r, http.StatusBadRequest, map[string]any{
 			"ok":    false,
-			"error": "Flow CDP 采集尚未启用，请先在设置中勾选启用",
+			"error": "请先启用 Flow 积分采集",
 		})
 		return
 	}
 	if len(settings.WSL.Profiles) == 0 {
 		writeJSON(w, r, http.StatusBadRequest, map[string]any{
 			"ok":    false,
-			"error": "尚未配置任何账号实例",
+			"error": "尚未配置账号",
 		})
 		return
 	}
@@ -167,7 +167,7 @@ func (s *Server) handleFlowRefresh(w http.ResponseWriter, r *http.Request) {
 	if len(results) == 0 {
 		writeJSON(w, r, http.StatusBadRequest, map[string]any{
 			"ok":    false,
-			"error": fmt.Sprintf("未找到匹配的账号实例 (%s)", req.TargetID),
+			"error": fmt.Sprintf("未找到账号 (%s)", req.TargetID),
 		})
 		return
 	}

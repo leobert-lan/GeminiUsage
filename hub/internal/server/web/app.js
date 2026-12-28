@@ -28,7 +28,7 @@
     if (res.status === 304) return { notModified: true };
     if (res.status === 401) {
       $('authBar').classList.remove('hidden');
-      throw new Error('需要输入访问密钥 (X-Hub-Token)');
+      throw new Error('需要访问密钥');
     }
     const json = await res.json();
     if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
@@ -111,10 +111,10 @@
       if (bc.coding.weeklyRemainingPct >= 0) parts.push(`周池 ${bc.coding.weeklyRemainingPct}%`);
       if (bc.coding.priorityWeight > 0) parts.push(`权重 ${bc.coding.priorityWeight.toFixed(2)}×`);
       const recStaleBadge = bc.coding.stale
-        ? `<span class="cache-pill" title="${esc(bc.coding.staleReason || '最近一次采集未拿到最新数据')}">历史缓存</span>`
+        ? `<span class="cache-pill" title="${esc(bc.coding.staleReason || '采集失败')}">历史缓存</span>`
         : '';
       if (!bc.coding.stale && staleCount > 0) {
-        codingKickerBadge = `<span class="cache-pill soft">含 ${staleCount} 个缓存账号</span>`;
+        codingKickerBadge = `<span class="cache-pill soft">含 ${staleCount} 项缓存</span>`;
       }
       if (bc.coding.stale && bc.coding.lastSyncedAt) {
         parts.push(`缓存自 ${relTime(bc.coding.lastSyncedAt)}`);
@@ -129,8 +129,8 @@
       codingNameHtml = `<span class="dec-name-wrap"><span class="dec-name muted">全部冷却中</span>${nrStaleBadge}</span>`;
       codingMetaHtml = `<span class="dec-meta bad">最快 ${esc(nr.account.label)}${wait ? ` (${esc(wait)})` : ''}</span>`;
     } else {
-      codingNameHtml = `<span class="dec-name muted">等待采集真实额度</span>`;
-      codingMetaHtml = `<span class="dec-meta">点右上角刷新或扩展采集</span>`;
+      codingNameHtml = `<span class="dec-name muted">暂无数据</span>`;
+      codingMetaHtml = '';
     }
 
     let videoNameHtml;
@@ -143,8 +143,8 @@
       videoNameHtml = `<span class="dec-name">${esc(bv.account.label)}</span>`;
       videoMetaHtml = `<span class="dec-meta ${bv.video.expiringSoon ? 'warn' : ''}">${esc(bal + exp)}</span>`;
     } else {
-      videoNameHtml = `<span class="dec-name muted">暂无积分数据</span>`;
-      videoMetaHtml = `<span class="dec-meta">未采集</span>`;
+      videoNameHtml = `<span class="dec-name muted">暂无数据</span>`;
+      videoMetaHtml = '';
     }
 
     $('decisionBar').innerHTML = `
@@ -210,7 +210,7 @@
             if (editingNodeId === n.nodeId) {
               return `<div class="node-row editing" data-node-id="${esc(n.nodeId)}">
                 <div class="node-edit-row">
-                  <input class="inp node-rename-input" type="text" value="${esc(displayName)}" placeholder="输入节点名称" data-rename-input="${esc(n.nodeId)}" />
+                  <input class="inp node-rename-input" type="text" value="${esc(displayName)}" placeholder="节点名称" data-rename-input="${esc(n.nodeId)}" />
                   <div class="node-actions">
                     <button class="btn sm primary" type="button" data-rename-save="${esc(n.nodeId)}">保存</button>
                     <button class="btn sm" type="button" data-rename-cancel="1">取消</button>
@@ -222,8 +222,8 @@
             const nodeDotCls = !n.online ? '' : n.lastStatus === 'warn' ? 'warn' : 'ok';
             const isWSL = n.collectorType === 'wsl_agy';
             const roleTag = isWSL
-              ? '<span class="node-role-tag wsl">WSL · 托管实例</span>'
-              : '<span class="node-role-tag chrome">外部节点</span>';
+              ? '<span class="node-role-tag wsl">WSL</span>'
+              : '<span class="node-role-tag chrome">外部</span>';
             return `<div class="node-row ${n.online ? '' : 'offline'}" data-node-id="${esc(n.nodeId)}">
               <div class="node-info">
                 <span class="dot ${nodeDotCls}"></span>
@@ -238,14 +238,14 @@
                 </div>
               </div>
               <div class="node-actions">
-                <button class="btn sm" type="button" data-node-trigger="${esc(n.nodeId)}" ${n.online ? '' : 'title="节点离线，指令将在其上线后生效"'}>采集</button>
+                <button class="btn sm" type="button" data-node-trigger="${esc(n.nodeId)}" ${n.online ? '' : 'title="节点离线"'}>采集</button>
                 <button class="btn sm" type="button" data-node-rename="${esc(n.nodeId)}">改名</button>
                 ${isWSL ? '' : `<button class="btn sm danger" type="button" data-node-delete="${esc(n.nodeId)}" data-node-label="${esc(displayName)}" data-node-online="${n.online ? '1' : '0'}">删除</button>`}
               </div>
             </div>`;
           })
           .join('')
-      : '<div class="muted xs">尚未配置 WSL 受控实例。点击右上角齿轮即可启用并填写账号列表。</div>';
+      : '<div class="muted xs">暂无节点</div>';
 
     if (editingNodeId) {
       const inp = $('nodesList').querySelector('input[data-rename-input]');
@@ -278,7 +278,7 @@
     const syncAgeEl = $('syncAge');
     syncAgeEl.className = `sync-age${staleCount > 0 ? ' warn' : ''}`;
     syncAgeEl.textContent = staleCount > 0
-      ? `${latestConfirmedIso ? `上次同步 ${relTime(latestConfirmedIso)}` : '未同步'} · ${staleCount} 项缓存警告`
+      ? `${latestConfirmedIso ? relTime(latestConfirmedIso) : '未同步'} · ${staleCount} 项缓存`
       : relTime(latestConfirmedIso || d.updatedAt);
     renderNodes(nodes);
     renderDecision(plan);
@@ -292,8 +292,7 @@
     if (ranked.length === 0) {
       $('accountsBox').innerHTML = `
         <div class="empty-card">
-          <div>尚无账号额度数据</div>
-          <p>在电脑 Chrome 扩展中点击「后台采集」或打开 Antigravity 页面点击「采集当前页」，也可点击右上角 + 手动添加。</p>
+          <div>暂无账号</div>
         </div>`;
       return;
     }
@@ -311,12 +310,12 @@
         }
 
         const staleTagHtml = c.stale
-          ? `<span class="stale-tag" title="${esc(c.staleReason || '最近一次采集未拿到最新数据')}">采集失败 · 历史缓存</span>`
+          ? `<span class="stale-tag" title="${esc(c.staleReason || '采集失败')}">历史缓存</span>`
           : '';
         const staleStripHtml = c.stale
           ? `<div class="stale-strip">
               <span class="stale-strip-icon" aria-hidden="true">⚠</span>
-              <span class="stale-strip-text">最近采集失败${c.lastAttemptAt ? `（${esc(relTime(c.lastAttemptAt))}）` : ''}：${esc(c.staleReason || '未获取到最新数据')} · 以下保留历史缓存</span>
+              <span class="stale-strip-text">采集失败${c.lastAttemptAt ? `（${esc(relTime(c.lastAttemptAt))}）` : ''}：${esc(c.staleReason || '未获取到最新数据')}</span>
             </div>`
           : '';
 
@@ -335,7 +334,7 @@
           const isTop = a.id === topPickId;
           paceHtml = `<div class="pace-foot">
             <span class="pace-detail">${esc(paceParts.join(' · '))}</span>
-            <span class="weight-pill ${isTop ? 'top' : ''}" title="双窗单位时间密度权重（周池 0.65 × 5H 饱和 0.35，满额未开窗 Pro 基准 = 1.00×）">权重 ${c.priorityWeight.toFixed(2)}×</span>
+            <span class="weight-pill ${isTop ? 'top' : ''}" title="推荐权重">权重 ${c.priorityWeight.toFixed(2)}×</span>
           </div>`;
         }
 
@@ -355,7 +354,7 @@
         // Surface diagnostic excerpt when quota is uncaptured or latest capture failed
         const diagHtml = (!c.known || c.stale) && a.lastRawExcerpt
           ? `<details class="diag">
-              <summary>${c.stale ? '最近采集失败 · 查看抓取原文' : '未命中额度数字 · 查看抓取原文'}</summary>
+              <summary>查看原始输出</summary>
               <div class="excerpt">${esc(a.lastRawExcerpt)}</div>
             </details>`
           : '';
@@ -417,14 +416,12 @@
         body: { targetNodeId: nodeId, action: 'refresh_now', reason: 'web_ui' },
       });
       const wslCnt = data?.wslTriggered || 0;
-      const flowCnt = data?.flowTriggered || 0;
       if (wslCnt > 0) {
-        const flowHint = flowCnt > 0 ? `（并后台同步 ${flowCnt} 个 Flow 积分）` : '';
-        toast(`已触发 ${wslCnt} 个 WSL 实例实时查询${flowHint}`);
+        toast('正在刷新');
         setTimeout(() => refresh(true), 2500);
         setTimeout(() => refresh(true), 7000);
       } else {
-        toast('尚未启用 WSL 实例，请先在右上角设置中配置');
+        toast('尚未配置采集账号');
       }
     } catch (e) {
       toast(e.message);
@@ -502,7 +499,7 @@
         body: { label },
       });
       editingNodeId = '';
-      toast(label ? `节点已改名为「${label}」` : '已恢复默认节点名');
+      toast('已保存');
       refresh(true);
     } catch (e) {
       toast(e.message);
@@ -510,10 +507,10 @@
   }
 
   $('btnPruneOffline').onclick = async () => {
-    if (!confirm('确定删除全部离线节点？活跃在线的节点不受影响。')) return;
+    if (!confirm('删除全部离线节点？')) return;
     try {
       const { data } = await api('/api/nodes/offline', { method: 'DELETE' });
-      toast(data.count > 0 ? `已清理 ${data.count} 个离线节点` : '当前没有需要清理的离线节点');
+      toast(data.count > 0 ? `已清理 ${data.count} 个` : '无离线节点');
       refresh(true);
     } catch (e) {
       toast(e.message);
@@ -548,13 +545,13 @@
       const label = del.dataset.nodeLabel || id;
       const isOnline = del.dataset.nodeOnline === '1';
       const msg = isOnline
-        ? `节点「${label}」当前在线。若对应 Chrome 扩展仍开启，删除后下次心跳会重新上线。\n确定删除？`
-        : `确定删除旧节点「${label}」(${id})？`;
+        ? `删除在线节点「${label}」？节点重连后将再次出现。`
+        : `删除节点「${label}」？`;
       if (!confirm(msg)) return;
       try {
         await api(`/api/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' });
         if (editingNodeId === id) editingNodeId = '';
-        toast(`已删除节点「${label}」`);
+        toast('已删除');
         refresh(true);
       } catch (err) {
         toast(err.message);
@@ -584,10 +581,10 @@
     const id = $('aId').value;
     if (!id) return;
     if (e.target.id === 'btnDeleteAcc') {
-      if (!confirm('确定删除该账号？')) return;
+      if (!confirm('删除该账号？')) return;
       await api(`/api/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
       $('accModal').classList.add('hidden');
-      toast('已删除账号');
+      toast('已删除');
       return refresh(true);
     }
     const q = e.target.closest('button[data-quick]');
@@ -597,7 +594,7 @@
         body: { action: q.dataset.quick },
       });
       $('accModal').classList.add('hidden');
-      toast('已更新状态');
+      toast('已更新');
       return refresh(true);
     }
   };
@@ -651,31 +648,23 @@
     badge.className = 'qq-status';
     if (state === 'connected') {
       badge.classList.add('ok');
-      badge.textContent = cfg?.targetOpenId ? '已连接 · 已绑定' : '已连接 · 待绑定';
-      const botName = st.botUsername ? `机器人「${st.botUsername}」` : 'WebSocket';
-      const modeMap = {
-        'markdown+keyboard': 'Markdown + 底部按钮',
-        markdown: 'Markdown 卡片 + 快捷指令',
-        text: '纯文本',
-      };
-      const extras = [];
-      if (st.richMode) extras.push(`消息形态：${modeMap[st.richMode] || st.richMode}`);
-      if (st.menuStatus) extras.push(`底部菜单：${st.menuStatus}`);
-      const suffix = extras.length ? ` ｜ ${extras.join(' · ')}` : '';
-      detail.textContent = (cfg?.targetOpenId
-        ? `${botName}在线，可直接在 QQ 发送或点击「额度」「刷新」「节点」。`
-        : `${botName}已上线，请现在打开手机 QQ 给机器人发送「绑定」完成自动绑定。`) + suffix;
+      badge.textContent = cfg?.targetOpenId ? '已连接' : '待绑定';
+      if (cfg?.targetOpenId) {
+        detail.textContent = [st.botUsername, st.menuStatus].filter(Boolean).join(' · ');
+      } else {
+        detail.textContent = '向机器人发送「绑定」完成关联';
+      }
     } else if (state === 'connecting') {
       badge.classList.add('warn');
       badge.textContent = '连接中';
-      detail.textContent = '正在向腾讯网关换票并建立 WebSocket 长连接...';
+      detail.textContent = '';
     } else if (state === 'error') {
       badge.classList.add('bad');
-      badge.textContent = '连接异常';
-      detail.textContent = st.lastError || '网关连接失败，请核对 AppID / AppSecret 或网络出口。';
+      badge.textContent = '连接失败';
+      detail.textContent = st.lastError || '请检查 AppID、AppSecret 或网络';
     } else {
       badge.textContent = '未启用';
-      detail.textContent = st?.lastError || '填入 AppID 与 AppSecret 保存后自动连线；首次私聊机器人发「绑定」即可写入 OpenID。';
+      detail.textContent = st?.lastError || '';
     }
   }
 
@@ -720,35 +709,37 @@
     badge.className = 'qq-status';
     if (!st) {
       badge.textContent = '未检测';
+      detail.textContent = '';
       return;
     }
     if (st.error) {
       badge.classList.add('bad');
-      badge.textContent = '环境异常';
+      badge.textContent = '异常';
       detail.textContent = st.error;
       return;
     }
     if (!st.distroReady || !st.binaryReady) {
       badge.classList.add('warn');
-      badge.textContent = '待安装';
-      detail.textContent = `未检测到 ${st.distro || 'GeminiAgyWSL'} 或 ${st.binaryPath || '/usr/local/bin/agy'}`;
+      badge.textContent = '未就绪';
+      detail.textContent = `未检测到 ${st.distro || 'GeminiAgyWSL'} 或 agy`;
       return;
     }
     const profs = Array.isArray(st.profiles) ? st.profiles : [];
-    const authed = profs.filter((p) => p.authenticated).length;
-    const unauthedNames = profs.filter((p) => p.enabled && !p.authenticated).map((p) => p.id);
-    if (st.enabled && profs.length > 0 && unauthedNames.length === 0) {
+    const enabledProfs = profs.filter((p) => p.enabled);
+    const authed = enabledProfs.filter((p) => p.authenticated).length;
+    const unauthedNames = enabledProfs.filter((p) => !p.authenticated).map((p) => p.id);
+    if (st.enabled && enabledProfs.length > 0 && unauthedNames.length === 0) {
       badge.classList.add('ok');
-      badge.textContent = `就绪 · agy ${st.agyVersion || ''}`.trim();
-      detail.textContent = `WSL「${st.distro}」正常，${authed}/${profs.length} 个账号实例已检测到登录凭证。`;
-    } else if (profs.length > 0 && unauthedNames.length > 0) {
+      badge.textContent = `就绪 (${authed}/${enabledProfs.length})`;
+      detail.textContent = st.agyVersion ? `agy ${st.agyVersion}` : '';
+    } else if (enabledProfs.length > 0 && unauthedNames.length > 0) {
       badge.classList.add('warn');
-      badge.textContent = `待登录 (${authed}/${profs.length})`;
-      detail.textContent = `WSL「${st.distro}」已装 agy ${st.agyVersion || ''}；以下实例尚未登录：${unauthedNames.join(', ')}（运行 wsl-agy.ps1 login <id>）。`;
+      badge.textContent = `待登录 (${authed}/${enabledProfs.length})`;
+      detail.textContent = `未登录：${unauthedNames.join(', ')}（wsl-agy.ps1 login <id>）`;
     } else {
       badge.classList.add('ok');
-      badge.textContent = `环境就绪 · agy ${st.agyVersion || ''}`.trim();
-      detail.textContent = `WSL「${st.distro}」已就绪，请在下方填写账号实例并勾选启用。`;
+      badge.textContent = '就绪';
+      detail.textContent = st.agyVersion ? `agy ${st.agyVersion}` : '';
     }
   }
 
@@ -768,11 +759,12 @@
     badge.className = 'qq-status';
     if (!st) {
       badge.textContent = '未检测';
+      detail.textContent = '';
       return;
     }
     if (st.error) {
       badge.classList.add('bad');
-      badge.textContent = '浏览器缺失';
+      badge.textContent = '异常';
       detail.textContent = st.error;
       return;
     }
@@ -782,15 +774,15 @@
     if (st.enabled && profs.length > 0 && pending.length === 0) {
       badge.classList.add('ok');
       badge.textContent = `就绪 (${ready}/${profs.length})`;
-      detail.textContent = `已检测到本机浏览器，全部 ${ready} 个隔离目录已初始化，平时无常驻进程。`;
+      detail.textContent = '';
     } else if (profs.length > 0 && pending.length > 0) {
       badge.classList.add('warn');
       badge.textContent = `待登录 (${ready}/${profs.length})`;
-      detail.textContent = `以下账号尚未初始化 Flow 登录目录：${pending.join(', ')}（运行 flow-browser.ps1 login <id>）。`;
+      detail.textContent = `未登录：${pending.join(', ')}（flow-browser.ps1 login <id>）`;
     } else {
       badge.classList.add('ok');
-      badge.textContent = '浏览器就绪';
-      detail.textContent = `已检测到本机浏览器，配置上方账号后即可使用。`;
+      badge.textContent = '就绪';
+      detail.textContent = '';
     }
   }
 
@@ -879,7 +871,7 @@
     const saved = await api('/api/settings', { method: 'PUT', body: cur });
     renderQQStatus(saved.data.qqbotStatus, saved.data.settings.notify.qqbot);
     $('cfgModal').classList.add('hidden');
-    toast('设置已保存并生效');
+    toast('已保存');
     refresh(true);
   };
 
@@ -888,7 +880,6 @@
     btn.disabled = true;
     try {
       await probeFlowStatus();
-      toast('已完成 Flow 状态检测');
     } finally {
       btn.disabled = false;
     }
@@ -899,7 +890,7 @@
     btn.disabled = true;
     try {
       const { data } = await api('/api/flow/refresh', { method: 'POST', body: { targetId: 'all' } });
-      toast(`Flow 采集完成：${data.okCount}/${data.total} 个账号成功`);
+      toast(`已采集 ${data.okCount}/${data.total}`);
       refresh(true);
     } catch (e) {
       toast(e.message);
@@ -913,7 +904,6 @@
     btn.disabled = true;
     try {
       await probeWSLStatus();
-      toast('已完成 WSL 状态检测');
     } finally {
       btn.disabled = false;
     }
@@ -924,7 +914,7 @@
     btn.disabled = true;
     try {
       const { data } = await api('/api/wsl/refresh', { method: 'POST', body: { targetNodeId: 'all' } });
-      toast(`WSL 采集完成：${data.freshCount}/${data.total} 个账号成功`);
+      toast(`已采集 ${data.freshCount}/${data.total}`);
       refresh(true);
     } catch (e) {
       toast(e.message);
@@ -937,8 +927,8 @@
     try {
       const { data } = await api('/api/notify/test', { method: 'POST' });
       const res = data.results || [];
-      if (!res.length) return toast('请先勾选并保存至少一个推送渠道');
-      toast(res.map((r) => `${r.channel}:${r.ok ? '成功' : r.detail}`).join(' | '));
+      if (!res.length) return toast('未启用推送渠道');
+      toast(res.map((r) => `${r.channel}: ${r.ok ? '成功' : r.detail}`).join(' | '));
     } catch (e) {
       toast(e.message);
     }
@@ -951,7 +941,7 @@
       const { data } = await api('/api/qqbot/menu', { method: 'POST' });
       const curSettings = await api('/api/settings');
       renderQQStatus(data.qqbotStatus || curSettings.data.qqbotStatus, curSettings.data.settings.notify.qqbot);
-      toast(data.ok ? '已同步 QQ 单聊底部菜单（请重进聊天窗查看）' : `菜单同步未生效：${data.error}`);
+      toast(data.ok ? '已同步' : `同步失败：${data.error}`);
     } catch (e) {
       toast(e.message);
     } finally {

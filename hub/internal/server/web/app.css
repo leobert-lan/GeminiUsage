@@ -582,6 +582,8 @@ h3 { font-size: 15px; }
   border: 1px solid var(--bd);
 }
 .sublabel { font-size: 12px; font-weight: 500; color: var(--tx); }
+.status-detail { margin-top: 4px; }
+.status-detail:empty { display: none; }
 
 .qq-status {
   font-size: 11px;

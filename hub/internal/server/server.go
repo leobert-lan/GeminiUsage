@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"gemini-usage-hub/internal/advisor"
+	"gemini-usage-hub/internal/flowcdp"
 	"gemini-usage-hub/internal/model"
 	"gemini-usage-hub/internal/notify"
 	"gemini-usage-hub/internal/qqbot"
@@ -51,13 +52,12 @@ type Server struct {
 	Sentinel         *sentinel.Sentinel
 	QQBot            *qqbot.Runner
 	WSL              *wslagy.Runner
+	Flow             *flowcdp.Runner
 	Token            string // Optional shared secret (X-Hub-Token)
 	Now              func() time.Time
 	QQRefreshTimeout time.Duration
 	QQRefreshSettle  time.Duration
-	SSEPingInterval  time.Duration
 
-	broker    *commandBroker
 	qqWaitMu  sync.Mutex
 	qqWaiters map[string]*qqRefreshWaiter
 
@@ -72,17 +72,20 @@ func New(st *store.Store, notifier *notify.Dispatcher, sent *sentinel.Sentinel, 
 	if sent == nil {
 		sent = sentinel.New()
 	}
+	dataDir := "data"
+	if st != nil {
+		dataDir = st.DataDir()
+	}
 	srv := &Server{
 		Store:            st,
 		Notifier:         notifier,
 		Sentinel:         sent,
 		WSL:              wslagy.NewRunner(nil),
+		Flow:             flowcdp.NewRunner(dataDir, nil),
 		Token:            strings.TrimSpace(token),
 		Now:              time.Now,
-		QQRefreshTimeout: 150 * time.Second,
-		QQRefreshSettle:  5 * time.Second,
-		SSEPingInterval:  20 * time.Second,
-		broker:           newCommandBroker(),
+		QQRefreshTimeout: 60 * time.Second,
+		QQRefreshSettle:  4 * time.Second,
 		qqWaiters:        make(map[string]*qqRefreshWaiter),
 		assets:           make(map[string]cachedAsset),
 		mux:              http.NewServeMux(),
@@ -144,9 +147,6 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/snapshot", s.withAuth(s.handleSnapshot))
 	s.mux.HandleFunc("/api/report", s.withAuth(s.handleReport))
 	s.mux.HandleFunc("/api/commands/trigger", s.withAuth(s.handleTriggerCommand))
-	s.mux.HandleFunc("/api/commands/poll", s.withAuth(s.handlePollCommand))
-	s.mux.HandleFunc("/api/commands/ack", s.withAuth(s.handleAckCommand))
-	s.mux.HandleFunc("/api/events/stream", s.withAuth(s.handleEventStream))
 	s.mux.HandleFunc("/api/accounts", s.withAuth(s.handleAccounts))
 	s.mux.HandleFunc("/api/accounts/", s.withAuth(s.handleAccountByID))
 	s.mux.HandleFunc("/api/nodes/offline", s.withAuth(s.handlePruneOfflineNodes))
@@ -157,6 +157,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/sentinel/check", s.withAuth(s.handleSentinelCheck))
 	s.mux.HandleFunc("/api/wsl/status", s.withAuth(s.handleWSLStatus))
 	s.mux.HandleFunc("/api/wsl/refresh", s.withAuth(s.handleWSLRefresh))
+	s.mux.HandleFunc("/api/flow/status", s.withAuth(s.handleFlowStatus))
+	s.mux.HandleFunc("/api/flow/refresh", s.withAuth(s.handleFlowRefresh))
 	s.mux.HandleFunc("/", s.handleStatic)
 }
 
@@ -373,64 +375,15 @@ func (s *Server) handleTriggerCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wslTriggered := s.TriggerWSLRefreshAsync(cmd.TargetNodeID, cmd.ID, cmd.Reason)
-	pushed := s.BroadcastCommand(cmd)
-	log.Printf("[hub] trigger: cmd=%s target=%s action=%s reason=%s wslTriggered=%d sseWoken=%d", cmd.ID, cmd.TargetNodeID, cmd.Action, cmd.Reason, wslTriggered, pushed)
+	flowTriggered := s.TriggerFlowRefreshAsync(cmd.TargetNodeID, cmd.Reason)
+	log.Printf("[hub] trigger: cmd=%s target=%s action=%s reason=%s wslTriggered=%d flowTriggered=%d",
+		cmd.ID, cmd.TargetNodeID, cmd.Action, cmd.Reason, wslTriggered, flowTriggered)
 	writeJSON(w, r, http.StatusOK, map[string]any{
-		"ok":           true,
-		"command":      cmd,
-		"wslTriggered": wslTriggered,
-		"sseWoken":     pushed,
+		"ok":            true,
+		"command":       cmd,
+		"wslTriggered":  wslTriggered,
+		"flowTriggered": flowTriggered,
 	})
-}
-
-func (s *Server) handlePollCommand(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	q := r.URL.Query()
-	nodeID := strings.TrimSpace(q.Get("nodeId"))
-	if nodeID == "" {
-		writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "nodeId is required"})
-		return
-	}
-	cmd := s.Store.PollCommand(
-		nodeID,
-		strings.TrimSpace(q.Get("label")),
-		strings.TrimSpace(q.Get("collectorType")),
-		strings.TrimSpace(q.Get("email")),
-		s.Now(),
-	)
-	if cmd != nil {
-		log.Printf("[hub] poll dispatch: node=%s -> cmd=%s (%s)", nodeID, cmd.ID, cmd.Reason)
-	}
-	writeJSON(w, r, http.StatusOK, map[string]any{
-		"ok":      true,
-		"command": cmd,
-	})
-}
-
-func (s *Server) handleAckCommand(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		CommandID string `json:"commandId"`
-		NodeID    string `json:"nodeId"`
-		Status    string `json:"status"`
-		Message   string `json:"message"`
-	}
-	if err := decodeJSON(r.Body, &req); err != nil {
-		writeJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	if err := s.Store.AckCommand(req.CommandID, req.NodeID, req.Status, req.Message, s.Now()); err != nil {
-		writeJSON(w, r, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	log.Printf("[hub] ack: cmd=%s node=%s status=%s msg=%s", req.CommandID, req.NodeID, req.Status, req.Message)
-	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {

@@ -125,8 +125,24 @@
         </label>
         <div class="full row">
           <button type="button" id="btnCheckWsl" class="btn sm">检测 WSL 状态</button>
-          <button type="button" id="btnRefreshWsl" class="btn sm">立即测试采集</button>
-          <span class="muted xs">首次登录请运行：<code>.\hub\scripts\wsl-agy.ps1 login &lt;id&gt;</code></span>
+          <button type="button" id="btnRefreshWsl" class="btn sm">立即采集编程额度</button>
+          <span class="muted xs">首次登录：<code>.\hub\scripts\wsl-agy.ps1 login &lt;id&gt;</code></span>
+        </div>
+
+        <div class="subpanel full">
+          <div class="row between">
+            <span class="sublabel">Google Flow 视频积分（本机瞬时无头 Chrome CDP · 零扩展）</span>
+            <span id="flowStatusBadge" class="qq-status">未检测</span>
+          </div>
+          <div id="flowStatusDetail" class="muted xs" style="margin-top:4px">共用上方账号 ID 列表，平时无常驻浏览器进程，按周期或手动触发瞬时拉起 5 秒读取后即退出。</div>
+        </div>
+        <label class="chk full"><input id="cFlowOn" type="checkbox" /> 启用本机无头 Chrome CDP 采集 Flow 视频积分</label>
+        <label>自动采集周期（小时，0=仅手动）<input id="cFlowInterval" type="number" min="0" max="168" value="6" /></label>
+        <label>浏览器路径（留空自动探测 Chrome）<input id="cFlowChrome" placeholder="自动探测本机 Chrome / Edge" /></label>
+        <div class="full row">
+          <button type="button" id="btnCheckFlow" class="btn sm">检测 Flow 状态</button>
+          <button type="button" id="btnRefreshFlow" class="btn sm">立即采集 Flow 积分</button>
+          <span class="muted xs">首次登录：<code>.\hub\scripts\flow-browser.ps1 login &lt;id&gt;</code></span>
         </div>
 
         <label class="full">Bark 推送地址（iOS）<input id="cBarkUrl" placeholder="https://api.day.app/你的Key" /></label>

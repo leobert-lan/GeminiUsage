@@ -1,18 +1,19 @@
 package server
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"gemini-usage-hub/internal/flowcdp"
 	"gemini-usage-hub/internal/model"
 	"gemini-usage-hub/internal/notify"
 	"gemini-usage-hub/internal/qqbot"
@@ -64,7 +65,7 @@ func TestServer_EndToEndRemoteTriggerReportAndETagCache(t *testing.T) {
 		t.Fatalf("expected 401 without token, got %d", recUnauth.Code)
 	}
 
-	// 3. Phone triggers remote refresh command
+	// 3. Phone/Web triggers refresh command
 	reqTrig := httptest.NewRequest(http.MethodPost, "/api/commands/trigger", bytes.NewBufferString(`{"targetNodeId":"all","action":"refresh_now"}`))
 	reqTrig.Header.Set("X-Hub-Token", "my-secret")
 	recTrig := httptest.NewRecorder()
@@ -73,41 +74,28 @@ func TestServer_EndToEndRemoteTriggerReportAndETagCache(t *testing.T) {
 		t.Fatalf("trigger failed: %d %s", recTrig.Code, recTrig.Body.String())
 	}
 
-	// 4. Office PC Chrome extension polls and receives the command
-	reqPoll := httptest.NewRequest(http.MethodGet, "/api/commands/poll?nodeId=office-pc-1&label=Office", nil)
-	reqPoll.Header.Set("X-Hub-Token", "my-secret")
-	recPoll := httptest.NewRecorder()
-	srv.ServeHTTP(recPoll, reqPoll)
-	var pollResp struct {
-		OK      bool                 `json:"ok"`
-		Command *model.RemoteCommand `json:"command"`
-	}
-	if err := json.Unmarshal(recPoll.Body.Bytes(), &pollResp); err != nil || pollResp.Command == nil {
-		t.Fatalf("expected command on poll, got %s", recPoll.Body.String())
-	}
-
-	// 5. Office PC reports fresh Antigravity + Flow balances back to Hub (auto-acking command)
+	// 4. Direct report updates account state cleanly
 	remCoding := 84
 	remWeek := 72
 	remVideo := 880
 	totVideo := 1000
 	repBody, _ := json.Marshal(model.ReportRequest{
-		NodeID:    "office-pc-1",
-		NodeLabel: "办公电脑 · 主号",
-		Account:   model.ReportAccountInput{Email: "alice@gmail.com", Label: "主号", Tier: "ai_pro"},
+		NodeID:        "wsl_alice",
+		NodeLabel:     "WSL · alice",
+		CollectorType: "wsl_agy",
+		Account:       model.ReportAccountInput{Email: "alice@gmail.com", Label: "主号", Tier: "ai_pro"},
 		Coding: &model.ReportCodingInput{
 			RemainingPct:       &remCoding,
 			WeeklyRemainingPct: &remWeek,
-			Models:             []model.ModelQuotaItem{{Name: "Gemini Neon", RemainingPct: 84}},
-			Source:             "antigravity_web",
+			Models:             []model.ModelQuotaItem{{Name: "Gemini Models", RemainingPct: 84}},
+			Source:             "agy_cli",
 		},
 		Video: &model.ReportVideoInput{
 			Remaining:    &remVideo,
 			MonthlyTotal: &totVideo,
 			ResetDate:    "2026-12-29",
-			Source:       "flow_web",
+			Source:       "flow_cdp",
 		},
-		CommandID: pollResp.Command.ID,
 	})
 	reqRep := httptest.NewRequest(http.MethodPost, "/api/report", bytes.NewReader(repBody))
 	reqRep.Header.Set("X-Hub-Token", "my-secret")
@@ -117,18 +105,7 @@ func TestServer_EndToEndRemoteTriggerReportAndETagCache(t *testing.T) {
 		t.Fatalf("report failed: %d %s", recRep.Code, recRep.Body.String())
 	}
 
-	// 6. Second poll should now return null command (already acked)
-	recPoll2 := httptest.NewRecorder()
-	srv.ServeHTTP(recPoll2, reqPoll)
-	var pollResp2 struct {
-		Command *model.RemoteCommand `json:"command"`
-	}
-	_ = json.Unmarshal(recPoll2.Body.Bytes(), &pollResp2)
-	if pollResp2.Command != nil {
-		t.Fatalf("expected command to be acked and cleared, got %+v", pollResp2.Command)
-	}
-
-	// 7. Snapshot returns evaluated plan and caches cleanly via ETag
+	// 5. Snapshot returns evaluated plan and caches cleanly via ETag
 	reqSnap := httptest.NewRequest(http.MethodGet, "/api/snapshot", nil)
 	reqSnap.Header.Set("X-Hub-Token", "my-secret")
 	recSnap := httptest.NewRecorder()
@@ -283,52 +260,27 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 	case <-time.After(60 * time.Millisecond):
 	}
 
-	// 4. Bring one collector node online via SSE stream and verify "节点" + instant "刷新" wake-up.
-	liveSrv := httptest.NewServer(srv)
-	defer liveSrv.Close()
-
-	streamCtx, cancelStream := context.WithCancel(context.Background())
-	defer cancelStream()
-	streamReq, _ := http.NewRequestWithContext(streamCtx, http.MethodGet, liveSrv.URL+"/api/events/stream?nodeId=pc-1&label=PC-主号", nil)
-	streamResp, err := http.DefaultClient.Do(streamReq)
-	if err != nil {
-		t.Fatalf("open sse stream: %v", err)
-	}
-	defer streamResp.Body.Close()
-
-	sseCmdCh := make(chan model.RemoteCommand, 2)
-	sseConnectedCh := make(chan struct{}, 1)
-	go func() {
-		scanner := bufio.NewScanner(streamResp.Body)
-		var curEvent string
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.HasPrefix(line, "event:") {
-				curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			} else if strings.HasPrefix(line, "data:") {
-				data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-				if curEvent == "connected" {
-					select {
-					case sseConnectedCh <- struct{}{}:
-					default:
-					}
-				} else if curEvent == "command" {
-					var cmd model.RemoteCommand
-					if json.Unmarshal([]byte(data), &cmd) == nil {
-						sseCmdCh <- cmd
-					}
-				}
+	// 4. Enable one WSL profile with mocked agy CLI and verify "节点" + instant "刷新" flow.
+	srv.WSL = wslagy.NewRunner(&fakeWSLExec{
+		handle: func(_ string, _ []string) wslagy.ExecResult {
+			return wslagy.ExecResult{
+				Stdout: `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.70},{"id":"gemini-5h","window":"5h","remaining_fraction":0.88}]}]}}}`,
 			}
-		}
-	}()
+		},
+	})
+	srv.WSL.Now = func() time.Time { return fixedNow }
 
-	select {
-	case <-sseConnectedCh:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for SSE connected event")
+	sWsl := st.Settings()
+	sWsl.WSL.Enabled = true
+	sWsl.WSL.Profiles = []model.WSLProfile{
+		{ID: "alice", Email: "alice@gmail.com", Label: "主号", Tier: "ai_pro", Enabled: true},
 	}
+	if err := st.UpdateSettings(sWsl, fixedNow); err != nil {
+		t.Fatalf("enable wsl: %v", err)
+	}
+	srv.syncWSLNodesNow()
 
-	// Verify "节点" command renders online Chrome node card.
+	// Verify "节点" command renders online WSL node card.
 	srv.HandleQQBotMessage(context.Background(), qqbot.InboundMessage{
 		Scene:   qqbot.SceneC2C,
 		OpenID:  "OWNER_OPENID",
@@ -336,11 +288,11 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 		Content: "节点",
 	})
 	rNodes := <-replyCh
-	if rNodes.MsgType != 2 || !strings.Contains(rNodes.Content, "PC-主号") || !strings.Contains(rNodes.Content, "在线") {
-		t.Fatalf("expected nodes card with online PC-主号, got %+v", rNodes)
+	if rNodes.MsgType != 2 || !strings.Contains(rNodes.Content, "WSL · 主号") || !strings.Contains(rNodes.Content, "在线") {
+		t.Fatalf("expected nodes card with online WSL · 主号, got %+v", rNodes)
 	}
 
-	// Owner sends "刷新" -> SSE collector receives command immediately (<200ms)!
+	// Owner sends "刷新" -> WSL executes directly and delivers fresh Markdown card with seq=2.
 	srv.HandleQQBotMessage(context.Background(), qqbot.InboundMessage{
 		Scene:   qqbot.SceneC2C,
 		OpenID:  "OWNER_OPENID",
@@ -348,48 +300,10 @@ func TestServer_QQBotBindQuotaAndAsyncRefresh(t *testing.T) {
 		Content: "刷新",
 	})
 	rAck := <-replyCh
-	if rAck.MsgID != "m-4" || rAck.MsgSeq != 1 || !strings.Contains(rAck.Content, "实时唤醒") {
-		t.Fatalf("expected instant SSE wake ack with seq=1, got %+v", rAck)
+	if rAck.MsgID != "m-4" || rAck.MsgSeq != 1 || !strings.Contains(rAck.Content, "WSL") {
+		t.Fatalf("expected instant WSL ack with seq=1, got %+v", rAck)
 	}
 
-	var pushedCmd model.RemoteCommand
-	select {
-	case pushedCmd = <-sseCmdCh:
-		if pushedCmd.Action != "refresh_now" {
-			t.Fatalf("unexpected SSE command: %+v", pushedCmd)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("expected instant SSE command broadcast within 1s")
-	}
-
-	rem5h := 88
-	remW := 70
-	vidRem := 920
-	vidTot := 1000
-	repJSON, _ := json.Marshal(model.ReportRequest{
-		NodeID: "pc-1",
-		Account: model.ReportAccountInput{
-			Email: "alice@gmail.com",
-			Label: "主号",
-			Tier:  "ai_pro",
-		},
-		Coding: &model.ReportCodingInput{
-			RemainingPct:       &rem5h,
-			WeeklyRemainingPct: &remW,
-		},
-		Video: &model.ReportVideoInput{
-			Remaining:    &vidRem,
-			MonthlyTotal: &vidTot,
-		},
-		CommandID: pushedCmd.ID,
-	})
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/report", bytes.NewReader(repJSON)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("report failed: %d %s", rec.Code, rec.Body.String())
-	}
-
-	// Passive reply #2 arrives with msg_seq=2 and rich Markdown quota card!
 	select {
 	case rDone := <-replyCh:
 		if rDone.MsgID != "m-4" || rDone.MsgSeq != 2 || rDone.MsgType != 2 {
@@ -611,4 +525,46 @@ func TestServer_WSLTriggerAndStatusFlow(t *testing.T) {
 	if len(nodes) != 1 || nodes[0].NodeID != "wsl_leo" || nodes[0].CollectorType != "wsl_agy" || !nodes[0].Online {
 		t.Fatalf("unexpected wsl node after refresh: %+v", nodes)
 	}
+
+	// 3. Flow CDP refresh merges video credits cleanly onto the same account without touching agy_cli coding quota
+	tmpDir := t.TempDir()
+	fakeChrome := filepath.Join(tmpDir, "chrome.exe")
+	_ = os.WriteFile(fakeChrome, []byte("stub"), 0o755)
+	_ = os.MkdirAll(filepath.Join(tmpDir, "flow-profiles", "leo", "Default"), 0o755)
+	_ = os.WriteFile(filepath.Join(tmpDir, "flow-profiles", "leo", "Default", "Preferences"), []byte("{}"), 0o644)
+
+	srv.Flow = flowcdp.NewRunner(tmpDir, fakeFlowFetcher{
+		snap: flowcdp.PageSnapshot{
+			URL:  "https://labs.google/fx/tools/flow",
+			Text: "PRO\n1,050 个 Google Flow 点数\n重置时间：1月9日22:17",
+		},
+	})
+	srv.Flow.Now = func() time.Time { return now }
+
+	cfg2 := st.Settings()
+	cfg2.Flow.Enabled = true
+	cfg2.Flow.ChromePath = fakeChrome
+	if err := st.UpdateSettings(cfg2, now); err != nil {
+		t.Fatalf("enable flow: %v", err)
+	}
+
+	recFlow := httptest.NewRecorder()
+	srv.ServeHTTP(recFlow, httptest.NewRequest(http.MethodPost, "/api/flow/refresh", bytes.NewBufferString(`{"targetId":"leo"}`)))
+	if recFlow.Code != http.StatusOK || !strings.Contains(recFlow.Body.String(), `"okCount":1`) {
+		t.Fatalf("unexpected flow refresh: %d %s", recFlow.Code, recFlow.Body.String())
+	}
+
+	snap2, _ := st.Snapshot(now)
+	if len(snap2.Accounts) != 1 || snap2.Accounts[0].Coding.RemainingPct != 88 || snap2.Accounts[0].Video.Remaining != 1050 || snap2.Accounts[0].Video.ResetDate != "2027-01-09" {
+		t.Fatalf("expected merged coding (88%%) + flow (1050 / 2027-01-09), got %+v", snap2.Accounts)
+	}
+}
+
+type fakeFlowFetcher struct {
+	snap flowcdp.PageSnapshot
+	err  error
+}
+
+func (f fakeFlowFetcher) Fetch(_ context.Context, _, _, _ string) (flowcdp.PageSnapshot, error) {
+	return f.snap, f.err
 }

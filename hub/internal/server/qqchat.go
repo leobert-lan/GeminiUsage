@@ -139,8 +139,8 @@ func (s *Server) HandleQQBotMessage(ctx context.Context, msg qqbot.InboundMessag
 
 	case isHelpCommand(cmdText):
 		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1,
-			"### GeminiUsage 指令控制台\n\n- **额度**：查看最优账号推荐与双额度看板\n- **刷新**：实时唤醒本机 Chrome 采集并回传最新卡片\n- **节点**：查看各 Chrome Profile 在线与最近上报状态\n- **帮助**：查看本说明",
-			"GeminiUsage 指令列表：\n· 额度 — 查看最优账号与双额度快照\n· 刷新 — 实时唤醒本机采集并回传\n· 节点 — 查看各 Chrome Profile 在线状态\n· 帮助 — 查看本指令说明",
+			"### GeminiUsage 指令控制台\n\n- **额度**：查看最优账号推荐与双额度看板\n- **刷新**：并发查询本机 WSL 受控实例并回传最新卡片（异步刷新 Flow 积分）\n- **节点**：查看各 WSL 账号实例在线与最近同步状态\n- **帮助**：查看本说明",
+			"GeminiUsage 指令列表：\n· 额度 — 查看最优账号与双额度快照\n· 刷新 — 并发查询本机 WSL 受控实例并回传\n· 节点 — 查看各 WSL 实例在线状态\n· 帮助 — 查看本指令说明",
 			true,
 		)
 
@@ -167,14 +167,12 @@ func (s *Server) HandleQQBotMessage(ctx context.Context, msg qqbot.InboundMessag
 func (s *Server) handleQQRefreshCommand(ctx context.Context, cfg model.QQBotConfig, msg qqbot.InboundMessage) {
 	now := s.Now()
 	s.syncWSLNodesNow()
-	_, nodes := s.Store.Snapshot(now)
-	online := countOnline(nodes)
 	wslCfg := s.Store.Settings().WSL
 	wslExpected := len(wslagy.MatchingProfiles(wslCfg, "all"))
 
-	if wslExpected == 0 && online == 0 {
-		md, plain := s.formatQQQuotaCard(now, "当前无在线采集节点（缓存快照）")
-		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, md, plain+"\n\n提示：请启用本机 WSL 实例，或确认 Chrome Profile 窗口已打开且扩展已开启。", true)
+	if wslExpected == 0 {
+		md, plain := s.formatQQQuotaCard(now, "尚未启用 WSL 采集实例（缓存快照）")
+		s.replyQQCard(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, md, plain+"\n\n提示：请在总端设置页启用本机 WSL 受控实例并配置账号列表。", true)
 		return
 	}
 
@@ -184,25 +182,12 @@ func (s *Server) handleQQRefreshCommand(ctx context.Context, cfg model.QQBotConf
 		return
 	}
 
-	// 若已启用 WSL 受控实例，先注册只关注 WSL 节点前缀的 waiter，避免异步 Chrome Flow 节点拖慢或干扰 QQ 实时回执。
-	if wslExpected > 0 {
-		s.registerQQRefreshWaiter(cmd.ID, msg, wslExpected, wslagy.NodeIDPrefix)
-	} else {
-		s.registerQQRefreshWaiter(cmd.ID, msg, online, "")
-	}
-
+	s.registerQQRefreshWaiter(cmd.ID, msg, wslExpected, wslagy.NodeIDPrefix)
 	wslTriggered := s.TriggerWSLRefreshAsync("all", cmd.ID, "qq_bot")
-	wokeLive := s.BroadcastCommand(cmd)
-	log.Printf("[qqbot] refresh queued: cmd=%s wslTriggered=%d onlineNodes=%d wokeLiveSSE=%d", cmd.ID, wslTriggered, online, wokeLive)
+	flowTriggered := s.TriggerFlowRefreshAsync("all", "qq_bot")
+	log.Printf("[qqbot] refresh queued: cmd=%s wslTriggered=%d flowTriggered=%d", cmd.ID, wslTriggered, flowTriggered)
 
-	var ackText string
-	if wslTriggered > 0 {
-		ackText = fmt.Sprintf("正在通过本机 WSL 并发查询 %d 个 Antigravity 实例，通常 2–6 秒内返回最新看板...", wslTriggered)
-	} else if wokeLive > 0 {
-		ackText = fmt.Sprintf("已实时唤醒 %d 个本机 Chrome 节点开始采集，通常 10–25 秒内返回最新看板...", wokeLive)
-	} else {
-		ackText = fmt.Sprintf("已向 %d 个在线节点下发采集指令，等待回报中（约 1 分钟内返回）...", online)
-	}
+	ackText := fmt.Sprintf("正在通过本机 WSL 并发查询 %d 个 Antigravity 实例，通常 3–8 秒内返回最新看板...", wslTriggered)
 	s.replyQQText(ctx, cfg, msg.Scene, msg.OpenID, msg.MsgID, 1, ackText)
 }
 
@@ -553,8 +538,8 @@ func (s *Server) formatQQNodesCard(now time.Time) (md string, plain string) {
 	plB.WriteString(fmt.Sprintf("采集节点状态 (%s)：在线 %d / %d 台", now.Local().Format("15:04"), online, len(nodes)))
 
 	if len(nodes) == 0 {
-		mdB.WriteString("\n尚未接入任何 WSL 实例或 Chrome 扩展节点。")
-		plB.WriteString("\n尚未接入任何 WSL 实例或 Chrome 扩展节点。")
+		mdB.WriteString("\n尚未配置任何 WSL 受控实例。")
+		plB.WriteString("\n尚未配置任何 WSL 受控实例。")
 		return mdB.String(), plB.String()
 	}
 
@@ -564,9 +549,9 @@ func (s *Server) formatQQNodesCard(now time.Time) (md string, plain string) {
 		if n.Online {
 			state = "在线"
 		}
-		roleTag := "Chrome·Flow"
+		roleTag := "自定义节点"
 		if n.CollectorType == wslagy.CollectorTypeWSL {
-			roleTag = "WSL·Antigravity"
+			roleTag = "WSL·CLI"
 		}
 		name := n.Label
 		if name == "" {

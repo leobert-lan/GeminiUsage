@@ -96,7 +96,35 @@ func normalizeStoreData(d model.StoreData) model.StoreData {
 		d.Settings.Notify.OneBot.TargetType = "private"
 	}
 	d.Settings.WSL = normalizeWSLSettings(d.Settings.WSL)
+	d.Settings.Flow = normalizeFlowSettings(d.Settings.Flow)
 	return d
+}
+
+func normalizeFlowSettings(f model.FlowSettings) model.FlowSettings {
+	def := model.DefaultSettings().Flow
+	f.ChromePath = strings.TrimSpace(f.ChromePath)
+	f.ProfilesDir = strings.TrimSpace(f.ProfilesDir)
+	f.TargetURL = strings.TrimSpace(f.TargetURL)
+	if f.TargetURL == "" {
+		f.TargetURL = def.TargetURL
+	}
+	if f.IntervalHours < 0 || f.IntervalHours > 168 {
+		f.IntervalHours = def.IntervalHours
+	}
+	if f.ActiveStartHour < 0 || f.ActiveStartHour > 23 {
+		f.ActiveStartHour = def.ActiveStartHour
+	}
+	if f.ActiveEndHour < 0 || f.ActiveEndHour > 24 {
+		f.ActiveEndHour = def.ActiveEndHour
+	}
+	if f.ActiveStartHour == 0 && f.ActiveEndHour == 0 {
+		f.ActiveStartHour = def.ActiveStartHour
+		f.ActiveEndHour = def.ActiveEndHour
+	}
+	if f.TimeoutSeconds < 10 || f.TimeoutSeconds > 120 {
+		f.TimeoutSeconds = def.TimeoutSeconds
+	}
+	return f
 }
 
 func normalizeWSLSettings(w model.WSLSettings) model.WSLSettings {
@@ -269,6 +297,11 @@ func (s *Store) Revision() int64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.data.Revision
+}
+
+// DataDir returns the directory holding the persisted hub-state.json file.
+func (s *Store) DataDir() string {
+	return filepath.Dir(s.path)
 }
 
 func (s *Store) Settings() model.Settings {

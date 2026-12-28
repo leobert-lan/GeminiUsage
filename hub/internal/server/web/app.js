@@ -222,8 +222,8 @@
             const nodeDotCls = !n.online ? '' : n.lastStatus === 'warn' ? 'warn' : 'ok';
             const isWSL = n.collectorType === 'wsl_agy';
             const roleTag = isWSL
-              ? '<span class="node-role-tag wsl">WSL · CLI</span>'
-              : '<span class="node-role-tag chrome">Chrome · Flow</span>';
+              ? '<span class="node-role-tag wsl">WSL · 托管实例</span>'
+              : '<span class="node-role-tag chrome">外部节点</span>';
             return `<div class="node-row ${n.online ? '' : 'offline'}" data-node-id="${esc(n.nodeId)}">
               <div class="node-info">
                 <span class="dot ${nodeDotCls}"></span>
@@ -245,7 +245,7 @@
             </div>`;
           })
           .join('')
-      : '<div class="muted xs">尚未接入电脑节点。在 Chrome 扩展的「配置」中填写本服务地址即可上线。</div>';
+      : '<div class="muted xs">尚未配置 WSL 受控实例。点击右上角齿轮即可启用并填写账号列表。</div>';
 
     if (editingNodeId) {
       const inp = $('nodesList').querySelector('input[data-rename-input]');
@@ -417,14 +417,14 @@
         body: { targetNodeId: nodeId, action: 'refresh_now', reason: 'web_ui' },
       });
       const wslCnt = data?.wslTriggered || 0;
-      const sseCnt = data?.sseWoken || 0;
+      const flowCnt = data?.flowTriggered || 0;
       if (wslCnt > 0) {
-        toast(`已触发 ${wslCnt} 个 WSL 实例实时查询${sseCnt > 0 ? `（并通知 ${sseCnt} 个扩展）` : ''}`);
-        setTimeout(() => refresh(true), 2200);
-        setTimeout(() => refresh(true), 5000);
-      } else {
-        toast(nodeId === 'all' ? '已下发采集指令，等待电脑回报' : '已向该节点下发采集指令');
+        const flowHint = flowCnt > 0 ? `（并后台同步 ${flowCnt} 个 Flow 积分）` : '';
+        toast(`已触发 ${wslCnt} 个 WSL 实例实时查询${flowHint}`);
         setTimeout(() => refresh(true), 2500);
+        setTimeout(() => refresh(true), 7000);
+      } else {
+        toast('尚未启用 WSL 实例，请先在右上角设置中配置');
       }
     } catch (e) {
       toast(e.message);
@@ -761,18 +761,64 @@
     }
   }
 
+  function renderFlowStatus(st) {
+    const badge = $('flowStatusBadge');
+    const detail = $('flowStatusDetail');
+    if (!badge || !detail) return;
+    badge.className = 'qq-status';
+    if (!st) {
+      badge.textContent = '未检测';
+      return;
+    }
+    if (st.error) {
+      badge.classList.add('bad');
+      badge.textContent = '浏览器缺失';
+      detail.textContent = st.error;
+      return;
+    }
+    const profs = Array.isArray(st.profiles) ? st.profiles : [];
+    const ready = profs.filter((p) => p.hasProfile).length;
+    const pending = profs.filter((p) => !p.hasProfile).map((p) => p.id);
+    if (st.enabled && profs.length > 0 && pending.length === 0) {
+      badge.classList.add('ok');
+      badge.textContent = `就绪 (${ready}/${profs.length})`;
+      detail.textContent = `已检测到本机浏览器，全部 ${ready} 个隔离目录已初始化，平时无常驻进程。`;
+    } else if (profs.length > 0 && pending.length > 0) {
+      badge.classList.add('warn');
+      badge.textContent = `待登录 (${ready}/${profs.length})`;
+      detail.textContent = `以下账号尚未初始化 Flow 登录目录：${pending.join(', ')}（运行 flow-browser.ps1 login <id>）。`;
+    } else {
+      badge.classList.add('ok');
+      badge.textContent = '浏览器就绪';
+      detail.textContent = `已检测到本机浏览器，配置上方账号后即可使用。`;
+    }
+  }
+
+  async function probeFlowStatus() {
+    try {
+      const { data } = await api('/api/flow/status');
+      renderFlowStatus(data.status);
+    } catch (e) {
+      renderFlowStatus({ error: e.message });
+    }
+  }
+
   $('btnSettings').onclick = async () => {
     try {
       const { data } = await api('/api/settings');
       const s = data.settings;
       const qb = s.notify.qqbot || {};
       const wsl = s.wsl || {};
+      const fl = s.flow || {};
       $('cWslOn').checked = !!wsl.enabled;
       $('cWslDistro').value = wsl.distro || 'GeminiAgyWSL';
       $('cWslInterval').value = String(wsl.intervalMinutes ?? 60);
       $('cWslStartHour').value = String(wsl.activeStartHour ?? 8);
       $('cWslEndHour').value = String(wsl.activeEndHour ?? 22);
       $('cWslProfiles').value = formatWSLProfilesText(wsl.profiles || []);
+      $('cFlowOn').checked = !!fl.enabled;
+      $('cFlowInterval').value = String(fl.intervalHours ?? 6);
+      $('cFlowChrome').value = fl.chromePath || '';
       $('cBarkOn').checked = !!s.notify.bark.enabled;
       $('cBarkUrl').value = s.notify.bark.serverUrl || '';
       $('cNtfyOn').checked = !!s.notify.ntfy.enabled;
@@ -786,6 +832,7 @@
       renderQQStatus(data.qqbotStatus, qb);
       $('cfgModal').classList.remove('hidden');
       probeWSLStatus();
+      probeFlowStatus();
     } catch (e) {
       toast(e.message);
     }
@@ -807,6 +854,17 @@
       timeoutSeconds: cur.wsl?.timeoutSeconds || 35,
       profiles: parseWSLProfilesText($('cWslProfiles').value),
     };
+    cur.flow = {
+      ...(cur.flow || {}),
+      enabled: $('cFlowOn').checked,
+      chromePath: $('cFlowChrome').value.trim(),
+      profilesDir: cur.flow?.profilesDir || '',
+      targetUrl: cur.flow?.targetUrl || 'https://labs.google/fx/tools/flow',
+      intervalHours: Math.max(0, Number($('cFlowInterval').value) || 0),
+      activeStartHour: cur.wsl.activeStartHour,
+      activeEndHour: cur.wsl.activeEndHour,
+      timeoutSeconds: cur.flow?.timeoutSeconds || 30,
+    };
     cur.notify.bark = { enabled: $('cBarkOn').checked, serverUrl: $('cBarkUrl').value.trim(), group: 'GeminiUsage' };
     cur.notify.ntfy = { enabled: $('cNtfyOn').checked, topicUrl: $('cNtfyUrl').value.trim() };
     cur.notify.qqbot = {
@@ -821,8 +879,33 @@
     const saved = await api('/api/settings', { method: 'PUT', body: cur });
     renderQQStatus(saved.data.qqbotStatus, saved.data.settings.notify.qqbot);
     $('cfgModal').classList.add('hidden');
-    toast(cur.wsl.enabled ? '设置已保存，WSL 受控实例已生效' : '设置已保存');
+    toast('设置已保存并生效');
     refresh(true);
+  };
+
+  $('btnCheckFlow').onclick = async () => {
+    const btn = $('btnCheckFlow');
+    btn.disabled = true;
+    try {
+      await probeFlowStatus();
+      toast('已完成 Flow 状态检测');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('btnRefreshFlow').onclick = async () => {
+    const btn = $('btnRefreshFlow');
+    btn.disabled = true;
+    try {
+      const { data } = await api('/api/flow/refresh', { method: 'POST', body: { targetId: 'all' } });
+      toast(`Flow 采集完成：${data.okCount}/${data.total} 个账号成功`);
+      refresh(true);
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      btn.disabled = false;
+    }
   };
 
   $('btnCheckWsl').onclick = async () => {

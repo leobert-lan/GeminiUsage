@@ -1,3 +1,7 @@
+> **【状态：已归档退场 / ARCHIVED】**  
+> **归档日期**：2026-12-28  
+> **退场说明**：本文描述的「Chrome 多 Profile 扩展 + 本机 SSE 唤醒」采集层已由本地无头 WSL2（`GeminiAgyWSL` 官方 `agy` CLI）+ 本机瞬时无头 Chrome CDP（`flowcdp`）全面替代，仅保留历史留痕；当前活跃架构请以根目录 `README.md` 与 `AGENTS.md` 为准。
+
 # GeminiUsage 架构上下文：Windows 单机总端 + QQ 官方单聊交互控制台
 
 > **文档属性**：阶段性研发上下文文档（Transitional Context Doc）  

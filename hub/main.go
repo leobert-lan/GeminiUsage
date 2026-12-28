@@ -46,6 +46,9 @@ func main() {
 	// Local headless WSL2 official agy CLI multi-account quota collector & heartbeat loop
 	go srv.StartWSLCollector(ctx)
 
+	// Low-frequency transient headless Chrome CDP collector for Google Flow video credits
+	go srv.StartFlowCollector(ctx)
+
 	// Background quota-reset public RSS sentinel loop
 	go func() {
 		// Initial check 5 seconds after boot

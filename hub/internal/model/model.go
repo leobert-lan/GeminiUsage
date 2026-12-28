@@ -281,6 +281,32 @@ type WSLSettings struct {
 	Profiles        []WSLProfile `json:"profiles"`
 }
 
+// FlowSettings 控制本机 Go 总端按需瞬时托管正版 Chrome 独立目录（原生 CDP）采集 Google Flow 视频积分。
+// 与 WSLSettings.Profiles 共用同一份账号列表（按 ID 映射到 <ProfilesDir>/<id>），彻底告别浏览器扩展与常驻窗口。
+//
+// 典型配置样例：
+//
+//	{
+//	  "enabled": true,
+//	  "chromePath": "",
+//	  "profilesDir": "",
+//	  "targetUrl": "https://labs.google/fx/tools/flow",
+//	  "intervalHours": 6,
+//	  "activeStartHour": 8,
+//	  "activeEndHour": 22,
+//	  "timeoutSeconds": 30
+//	}
+type FlowSettings struct {
+	Enabled         bool   `json:"enabled"`
+	ChromePath      string `json:"chromePath,omitempty"`  // 留空自动探测本机 Chrome / Edge
+	ProfilesDir     string `json:"profilesDir,omitempty"` // 留空默认为 <dataDir>/flow-profiles
+	TargetURL       string `json:"targetUrl,omitempty"`   // 默认 https://labs.google/fx/tools/flow
+	IntervalHours   int    `json:"intervalHours"`         // 自动低频采集间隔（小时），0=仅按需触发
+	ActiveStartHour int    `json:"activeStartHour"`       // 活跃开始小时 [0..23]
+	ActiveEndHour   int    `json:"activeEndHour"`         // 活跃结束小时 [1..24]
+	TimeoutSeconds  int    `json:"timeoutSeconds"`        // 单账号无头采集超时（秒）
+}
+
 type Settings struct {
 	VeoLiteCost       int              `json:"veoLiteCost"`
 	VeoQualityCost    int              `json:"veoQualityCost"`
@@ -288,6 +314,7 @@ type Settings struct {
 	Notify            NotifySettings   `json:"notify"`
 	Sentinel          SentinelSettings `json:"sentinel"`
 	WSL               WSLSettings      `json:"wsl"`
+	Flow              FlowSettings     `json:"flow"`
 }
 
 type StoreData struct {
@@ -374,6 +401,14 @@ func DefaultSettings() Settings {
 			ActiveEndHour:   22,
 			TimeoutSeconds:  35,
 			Profiles:        []WSLProfile{},
+		},
+		Flow: FlowSettings{
+			Enabled:         false,
+			TargetURL:       "https://labs.google/fx/tools/flow",
+			IntervalHours:   6,
+			ActiveStartHour: 8,
+			ActiveEndHour:   22,
+			TimeoutSeconds:  30,
 		},
 	}
 }
